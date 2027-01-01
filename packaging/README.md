@@ -30,7 +30,10 @@ The pinned Blood setup action supports macOS ARM64 and Linux x86-64. The runners
 To check a release locally, use Python 3.12+ and the pinned Blood toolchain under `~/.blood/toolchains`. Choose the target that matches the host.
 
 ```sh
+blood pkg fetch
+git diff --exit-code HEAD -- package.blood package.lock
 blood pkg fetch --frozen
+export BLOOD_OFFLINE=1
 make test
 BLOOD_CPU=generic make terminal compatibility
 python3 packaging/archive.py darwin-arm64

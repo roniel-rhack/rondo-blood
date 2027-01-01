@@ -18,7 +18,10 @@ The Go command stays at `rondo`. Both clients use the same data directory by def
 
 Tested on Apple silicon with Blood 0.0.30 and the system SQLite library. Use a UTF-8 terminal. Building requires Blood, a native linker and a 64-bit SQLite library with JSON support.
 
+The first fetch populates the package cache and records provenance. The frozen check verifies the cached dependencies without fetching anything.
+
 ```sh
+blood pkg fetch
 blood pkg fetch --frozen
 blood build
 ./rondo

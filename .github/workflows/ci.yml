@@ -44,11 +44,18 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Check the locked package and run native tests
+      - name: Fetch and verify locked dependencies
         run: |
+          git ls-files --error-unmatch package.blood package.lock
+          blood pkg fetch
+          git diff --exit-code HEAD -- package.blood package.lock
           blood pkg fetch --frozen
+          echo "BLOOD_OFFLINE=1" >> "$GITHUB_ENV"
+
+      - name: Check the package and run native tests
+        run: |
           make test
-          git diff --exit-code -- package.blood package.lock
+          git diff --exit-code HEAD -- package.blood package.lock
 
       - name: Build and test terminal interactions
         run: make terminal
