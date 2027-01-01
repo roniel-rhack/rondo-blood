@@ -1,0 +1,37 @@
+namespace rondo
+
+@derive(std.Json) struct Appearance {
+    theme: str = "auto"
+    language: str = "en"
+}
+
+fn appearance(root: str, a: Args) -> Appearance needs { std.sys.Fs } fails { Error } {
+    let raw = std.sys.Fs.read_text("$root/appearance.json") ?? ""
+    let saved = std.json.decode<Appearance>(raw) ?? Appearance {}
+    let theme = a.flag("theme",saved.theme)
+    let language = a.flag("lang",saved.language)
+    if theme != "auto" && theme != "dark" && theme != "light" && theme != "high-contrast" { fail err("Expected auto, dark, light or high-contrast") }
+    if language != "en" && language != "es" { fail err("Expected en or es") }
+    Appearance { theme, language }
+}
+
+fn Appearance.save(look: Appearance, root: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_atomic("$root/appearance.json",std.bytes.of_str(std.json.encode_pretty(look))) catch {
+        std.sys.IoError { .. } => fail err("Cannot save appearance.json")
+    }
+}
+
+fn draw(mut s: State, mut v: tui.View<str>) {
+    if s.look.theme == "auto" { draw_body(mut s,mut v); return }
+    let th = if s.look.theme == "light" { tui.Theme.light(v.color_depth()) } else { tui.Theme.dark(v.color_depth()) }
+    if s.look.theme == "high-contrast" {
+        th.base = ui.tokens.PackedColor.hex(0x000000)
+        th.sunken = th.base
+        th.raised = ui.tokens.PackedColor.hex(0x202530)
+        th.selected = ui.tokens.PackedColor.hex(0x13365a)
+        th.text.foreground = ui.tokens.PackedColor.hex(0xffffff)
+        th.quiet.foreground = ui.tokens.PackedColor.hex(0xd4e1f4)
+        th.border = ui.tokens.PackedColor.hex(0x99adc4)
+    }
+    v.with_theme(th) { v => draw_body(mut s,mut v) }
+}

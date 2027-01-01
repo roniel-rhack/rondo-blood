@@ -1,0 +1,79 @@
+namespace rondo
+
+fn confirm(a: Args) -> bool needs { std.sys.Stdio } fails { Error } {
+    if !destructive(a) || a.has("force") { return true }
+    if !std.sys.Stdio.is_tty(0) { fail err("Use --force to confirm without a terminal") }
+    std.sys.Stdio.eprintln("Confirm ${std.text.join(a.words," ")}? [y/N]")
+    let input = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut input) ?? 0
+    let answer = std.text.lower((input.to_str() ?? "").trim())
+    answer == "y" || answer == "yes"
+}
+
+fn can_read(a: Args) -> bool {
+    let op = a.word(1)
+    match a.word(0) {
+        "" | "list" | "show" | "stats" | "export" => true,
+        "config" => op == "get" || op == "list",
+        "journal" => op == "show" || op == "list",
+        "note" | "subtask" => op == "list",
+        "timelog" => op == "list" || op == "summary",
+        "focus" => op == "status" || op == "stats",
+        "recur" => op == "preview",
+        _ => false
+    }
+}
+
+fn start() -> str needs { SQLite, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { Error } {
+    let words = std.os.args()
+    let a = parse(words)?
+    if a.has("help") || a.word(0) == "help" { return HELP }
+    if a.word(0) == "completion" { return completion(a.word(1))? }
+    let readonly = a.has("read-only")
+    if readonly && !can_read(a) { fail err("Read-only mode") }
+    if a.word(0) == "skill" { return install_skill(a)? }
+    if !confirm(a)? { return "Cancelled" }
+    let home = std.sys.Env.var_non_empty("HOME") ?? fail err("Missing HOME")
+    let root = std.sys.Env.var_non_empty("RONDO_HOME") ?? "$home/.todo-app"
+    if !readonly { std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail err("Cannot create $root") } }
+    let db = connect("$root/todo.db",readonly)?
+    defer db.close()
+    if readonly { db.exec("pragma query_only=on")? } else {
+        let existed = db.scalar("select 1 from sqlite_master where type='table' and name='tasks'")? == "1"
+        if existed { db.backup("$root/backups") catch { Error { message } => std.sys.Stdio.eprintln("Backup warning: $message") } }
+        db.setup()?
+        if !existed { db.backup("$root/backups") catch { Error { message } => std.sys.Stdio.eprintln("Backup warning: $message") } }
+    }
+    let cfg = load_config(db,root) catch { Error { message } => {
+        std.sys.Stdio.eprintln("Config warning: $message")
+        Config {}
+    }}
+    if a.words.is_empty() { interactive(db,cfg,root,appearance(root,a)?,readonly)?; return "" }
+    if a.word(0) == "batch" {
+        let input = std.sys.Stdio.read_all_bytes(67108864) catch { std.sys.IoError { .. } => fail err("Cannot read stdin") }
+        return batch(db,input.to_str() ?? "",mut cfg,root)
+    }
+    let result = execute(db,a,mut cfg,root)?
+    if !a.json() && a.word(0) != "export" && !a.has("quiet") {
+        let styled = !a.has("no-color") && std.sys.Stdio.is_tty(1) && a.flag("format","table") == "table" && std.sys.Env.var_non_empty("NO_COLOR") is .None
+        if result.starts_with("ID\t") || result.starts_with("DATE\t") || result.starts_with("KEY\t") { return table_text(result,styled) }
+        if !styled { return result }
+        let lines = std.text.splitn(result,"\n",2)
+        if lines.len() == 2 { return "\u{1b}[1;36m${lines[0]}\u{1b}[0m\n${lines[1]}" }
+    }
+    result
+}
+
+pub fn main() -> u8 {
+    provide { SQLite, std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let result = start() catch { Error { message } => {
+            std.sys.Stdio.eprintln("Error: $message")
+            return 1
+        }}
+        if result != "" {
+            let end = if result.ends_with("\n") { "" } else { "\n" }
+            std.sys.Stdio.write_out("$result$end") catch { std.sys.IoError { .. } => return 1 }
+        }
+        0
+    }
+}

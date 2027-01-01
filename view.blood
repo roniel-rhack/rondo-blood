@@ -1,0 +1,222 @@
+namespace rondo
+
+fn accent(th: tui.Theme) -> ui.tokens.PackedColor {
+    if th.mode is .Dark { ui.tokens.PackedColor.hex(0x51d9d1) } else { ui.tokens.PackedColor.hex(0x006969) }
+}
+fn priority_color(th: tui.Theme, p: str) -> ui.tokens.PackedColor {
+    match p {
+        "Urgent" => if th.mode is .Dark { ui.tokens.PackedColor.hex(0xff8cc6) } else { ui.tokens.PackedColor.hex(0xa02060) },
+        "High" => th.danger.foreground, "Medium" => th.warn.foreground, _ => th.ok.foreground
+    }
+}
+fn due_badge(t: Task, today: str) -> str {
+    if t.due_date == "" || t.status == "Done" { return "" }
+    if t.due_date < today { return "OVERDUE" }
+    if t.due_date == today { return "TODAY" }
+    let now = std.time.parse_date(today) catch { std.Malformed {} => return "" }
+    if t.due_date <= std.time.format_date(std.time.add_days(now,3)) { return "SOON" }
+    ""
+}
+fn done_count(t: Task) -> u64 {
+    let n = 0u64
+    for x in t.subtasks { if x.completed { n += 1 } }
+    n
+}
+fn start_at(index: u64, size: u64, count: u64) -> u64 {
+    if count <= size || index <= size/2 { return 0 }
+    std.num.min(index-size/2,count-size)
+}
+fn tabs(s: State, mut v: tui.View<str>) {
+    let th = v.theme()
+    let w = v.width()
+    let n = s.totals
+    let titles = ["All","Active","Done","Journal"]
+    let counts = [n.total,n.pending+n.active,n.done,s.days.len()]
+    v.row(width: .Fill, height: .fixed(1), background: th.raised) { v =>
+        if w >= 54 && (w >= 80 || s.timer.id == 0) { v.text(" RonDO   ", foreground: accent(th), bold:true) }
+        for i in 0..4u64 {
+            let on = s.tab == i
+            let name = s.tr(titles[i])
+            let label = if w < 40 || (s.readonly && w < 45) { " ${name[0..3]} " } else if w >= 65 { " $name ${counts[i]} " } else { " $name " }
+            v.text(label, bold: on, background: if on { accent(th) } else { th.raised },
+                foreground: if on { th.base } else { th.quiet.foreground })
+            v.on_click("tab:$i")
+        }
+        v.spacer(.Fill,.fixed(1))
+        if s.readonly { v.text(s.tr("READ ONLY"),foreground:th.warn.foreground,bold:true) }
+        else if w >= 89 || (w >= 50 && s.timer.id != 0) {
+            let label = if s.timer.id != 0 && s.timer.kind == 0 {
+                "${s.timer.label(s.look.language == "es")}   ${s.timer.cycle+1}/${s.cfg.focus.long_break_interval}"
+            } else if s.timer.id != 0 || s.timer.finished { s.timer.label(s.look.language == "es") }
+                else { "${s.tr("Focus")}  ${s.progress.today}/${s.progress.goal}" }
+            v.text(" ◷  $label  ", foreground: accent(th), bold:true)
+            v.on_click("timer")
+        }
+    }
+}
+
+fn task_row(s: State, mut v: tui.View<str>, i: u64, stride: u64) {
+    let th = v.theme()
+    let t = s.tasks[i]
+    let selected = i == s.index
+    let bg = if selected { th.selected } else { th.base }
+    let done = t.status == "Done"
+    let mark = if s.selection.contains(t.id) { "☑" } else { match t.status { "Done" => "✓", "In Progress" => "◐", _ => "○" } }
+    let p = match t.priority { "Urgent" => "URG!", "High" => "HIGH", "Medium" => " MED", _ => " LOW" }
+    let icon = if done { th.ok.foreground } else if t.status == "Pending" { th.quiet.foreground } else { th.warn.foreground }
+    let fg = if done { th.quiet.foreground } else if selected { accent(th) } else { th.text.foreground }
+    v.row(width:.Fill,height:.fixed(1),background:bg) { v =>
+        v.text(if selected { "▸ " } else { "  " },foreground:accent(th),bold:true)
+        v.text("$mark ",foreground:icon)
+        v.text("${s.tr(p)} ",foreground:priority_color(th,t.priority),bold:true)
+        if s.query != "" { highlight(mut v,t.title,s.query,fg) }
+        else { v.text(t.title,width:.Fill,foreground:fg,bold:selected,strike:done) }
+        if t.recurrence != "" { v.text(" ↻ ",foreground:accent(th)) }
+    }
+    v.on_click("row:$i")
+    if stride > 1 {
+        v.rich(width:.Fill,height:.fixed(1),background:bg) { v =>
+            v.span("         ")
+            for b in t.blocked_by_detail {
+                if b.status != "Done" { v.span("${s.tr("BLOCKED")}  ",foreground:th.danger.foreground); break }
+            }
+            if t.due_date != "" {
+                let badge = due_badge(t,s.today)
+                let due = if badge == "TODAY" { s.tr("Today") } else { short_date(t.due_date,s.today,s.cfg.date_format,s.look.language == "es") }
+                let color = if badge == "OVERDUE" { th.danger.foreground } else if badge != "" { th.warn.foreground } else { th.quiet.foreground }
+                v.span("$due  ",foreground:color)
+            }
+            if !t.subtasks.is_empty() {
+                let pending = done && done_count(t) < t.subtasks.len()
+                if pending { v.span("! ",foreground:th.warn.foreground) }
+                v.span("${done_count(t)}/${t.subtasks.len()}  ",foreground:if pending { th.warn.foreground } else { th.quiet.foreground })
+            }
+            for tag in t.tags { v.span("#$tag  ",foreground:accent(th)) }
+            if t.tags.is_empty() && t.subtasks.is_empty() && t.due_date == "" {
+                v.span("#${t.id}  ${s.tr(t.status)}",foreground:th.quiet.foreground)
+            }
+        }
+        v.on_click("row:$i")
+    }
+}
+
+fn list_pane(s: State, mut v: tui.View<str>, rows: u64, width: u16) {
+    let th = v.theme()
+    let journal = s.tab == 3
+    let color = if !s.right { accent(th) } else { th.border }
+    let title = if journal { "Journal" } else if s.filter_id > 1 && s.filter_id < 9 { FILTERS[s.filter_id].clone() } else { "Tasks" }
+    let sort = if journal { if s.hidden { "all days" } else { "by date" } } else if s.group > 0 { s.tr(GROUPS[s.group]) } else { s.sort.clone() }
+    let pos = if s.length() == 0 { 0u64 } else { s.index+1 }
+    let compact = rows < 9
+    let stride = if compact { 1u64 } else if journal { 2u64 } else { 3u64 }
+    // The last visible task needs no trailing gap.
+    let gap = if stride == 3 { 1u64 } else { 0u64 }
+    let page = (rows+gap)/stride
+    let start = start_at(s.index,page,s.length())
+    v.col_keyed("list",width:.fixed(width),height:.Fill,border:.Rounded,border_color:color,padding:.x(1),clip:true) { v =>
+        v.row(width:.Fill,height:.fixed(1)) { v =>
+            v.text("1  ${s.tr(title)}",foreground:accent(th),bold:true)
+            v.spacer(.Fill,.fixed(1))
+            if std.text.str_width(s.tr(title))+std.text.str_width(s.tr(sort))+std.text.str_width("$pos/${s.length()}")+10 <= width.to_u64() { v.text("${s.tr(sort)}  ",foreground:th.quiet.foreground) }
+            v.text("$pos/${s.length()}",foreground:th.quiet.foreground)
+        }
+        v.on_click("left")
+        v.divider()
+        if !s.bands.is_empty() {
+            grouped(s,mut v,rows,stride)
+        } else if s.length() == 0 {
+            let empty = if s.filtered() { "No matches · Esc to clear" }
+                else if s.readonly { if journal { "No entries" } else { "No tasks" } }
+                else if journal { "Press a to write an entry" } else { "Press a to add a task" }
+            v.text(s.tr(empty),foreground:th.quiet.foreground,wrap:true)
+        } else {
+            let stop = std.num.min(start+page,s.length())
+            let before = start*stride
+            v.scroll("items",width:.Fill,height:.fixed((page*stride-gap).to_u16()),offset_y:before.to_u32(),scrollbar:s.length() > page) { v =>
+                skip_rows(mut v,before)
+                for i in start..stop {
+                    if journal {
+                        let d = s.days[i]
+                        let bg = if s.index == i { th.selected } else { th.base }
+                        let mark = if s.index == i { "▸" } else { " " }
+                        let flag = if d.hidden { s.tr("hidden") } else { "" }
+                        v.text("$mark ${day_label(d.date,s.today,s.cfg.date_format,s.look.language == "es")}   ${d.entries.len()}  $flag",width:.Fill,background:bg,foreground:accent(th),bold:true)
+                        v.on_click("row:$i")
+                        if !compact {
+                            let preview = if d.entries.is_empty() { s.tr("No entries") } else { d.entries[0].body.clone() }
+                            v.text("  $preview",width:.Fill,height:.fixed(1),background:bg,foreground:th.quiet.foreground)
+                            v.on_click("row:$i")
+                        }
+                    } else {
+                        if i > start && gap > 0 { v.spacer(.Fill,.fixed(1)) }
+                        task_row(s,mut v,i,stride)
+                    }
+                }
+                skip_rows(mut v,(s.length()-stop)*stride)
+            }
+        }
+    }
+}
+
+fn footer(mut s: State, mut v: tui.View<str>) {
+    let th = v.theme()
+    let width = v.width()
+    if s.mode == "Search" {
+        let hint = s.tr("Search…")
+        s.input.sync_scroll(width-5,1)
+        v.row(width:.Fill,height:.fixed(1)) { v =>
+            v.text(" /  ",foreground:accent(th),bold:true)
+            tui.text_input(mut v,"search",mut s.input,hint,foreground:th.text.foreground,background:th.selected)
+        }
+        return
+    }
+    let n = s.totals
+    if !s.selection.is_empty() {
+        tui.kit.status_bar(mut v,"footer","${s.selection.len()} ${s.tr("selected")}",s.tr(if width >= 62 { "Space toggle   Enter actions   Esc clear" } else { "Enter actions" }))
+        return
+    }
+    let status = if s.notice != "" { s.tr(s.notice) }
+        else if s.filtered() { s.scope_label(width) }
+        else if s.maximized { s.tr("m  Restore panels") }
+        else if s.group > 0 && s.tab != 3 { if width < 40 { s.tr("z fold   Z expand all") } else { "${s.tr(GROUPS[s.group])}  ·  ${s.tr("z fold   Z expand all")}" } }
+        else if s.tab == 3 { "${s.days.len()} ${s.tr("days")}" }
+        else { "${n.total} ${s.tr("tasks")}   ${n.done} ${s.tr("done")}   ${n.active} ${s.tr("in progress")}" }
+    let hint = if s.readonly && width < 58 { "/   :   ?   q" }
+        else if s.readonly { "/ find   f filter   : commands   ? keys   q quit" }
+        else if s.timer.finished { "Enter  continue   Esc  stop" }
+        else if width < 50 && s.timer.id != 0 { s.timer.label(s.look.language == "es") }
+        else if width < 48 { "a new   ? keys   q quit" }
+        else if width < 78 { "Tab tabs   1/2 panels   a new   ? keys" }
+        else if s.tab == 3 { "a selected day   A today   e edit   d delete   h hide   ? keys" }
+        else if s.notes { "a note   e edit   d delete   Esc back   ? keys" }
+        else if s.right { "a subtask   s toggle   e edit   d delete   n notes   1 list   ? keys" }
+        else { "a new   + quick   / find   f filter   g group   : commands   ? keys   q quit" }
+    let keys = s.tr(hint)
+    let fits = std.text.str_width(status)+std.text.str_width(keys)+5 <= width.to_u64()
+    if fits || s.notice != "" || s.filtered() || s.maximized || s.group > 0 { tui.kit.status_bar(mut v,"footer",status,if fits { keys } else { "" }) }
+    else { tui.kit.status_bar(mut v,"footer",keys,"") }
+}
+
+fn State.list_width(s: State, width: u16) -> u16 {
+    if width < 74 || s.maximized { return width }
+    std.num.clamp((width.to_f64()*s.cfg.panel_ratio).to_u16(),28u16,width-32)
+}
+
+fn draw_body(mut s: State, mut v: tui.View<str>) {
+    let w = v.width()
+    let h = v.height()
+    let th = v.theme()
+    if w < 30 || h < 10 { v.text("RonDO · enlarge terminal"); return }
+    let left = s.list_width(w)
+    let split = left < w
+    let rows = h.to_u64()-6
+    v.col(width:.Fill,height:.Fill,background:th.base) { v =>
+        tabs(s,mut v)
+        v.row(width:.Fill,height:.Fill) { v =>
+            if split || !s.right { list_pane(s,mut v,rows,left) }
+            if split || s.right { detail_pane(mut s,mut v,rows,if split { w-left } else { w }) }
+        }
+        footer(mut s,mut v)
+        if s.mode != "" && s.mode != "Search" { dialog(mut s,mut v) }
+    }
+}

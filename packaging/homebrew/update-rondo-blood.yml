@@ -1,0 +1,47 @@
+# Install in .github/workflows/ in roniel-rhack/homebrew-tap.
+name: Update rondo-blood formula
+
+on:
+  repository_dispatch:
+    types: [rondo-blood-release]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version (e.g. 0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency: update-rondo-blood
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    if: github.ref_name == github.event.repository.default_branch
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Verify release assets and render the formula
+        env:
+          VERSION: ${{ inputs.version || github.event.client_payload.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${VERSION#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir -p Formula
+          (
+            cd "$RUNNER_TEMP"
+            gh release download "v$version" --repo roniel-rhack/rondo-blood \
+              --pattern checksums.txt --pattern rondo-blood-darwin-arm64.tar.gz --pattern rondo-blood-linux-amd64.tar.gz
+            sha256sum rondo-blood-darwin-arm64.tar.gz rondo-blood-linux-amd64.tar.gz | diff - checksums.txt
+          )
+          python3 packaging/homebrew/render.py "$version" "$RUNNER_TEMP/checksums.txt" > Formula/rondo-blood.rb
+          ruby -c Formula/rondo-blood.rb
+      - name: Update only the Blood formula
+        run: |
+          git add -- Formula/rondo-blood.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Update rondo-blood formula"
+          git push origin HEAD

@@ -1,0 +1,127 @@
+namespace rondo
+
+@derive(Copy) struct Completion {
+    include_pending: bool = false
+    copy_checklist: bool = false
+}
+
+fn State.confirm_completion(mut s: State, ids: Vec<u64>) -> bool {
+    let pending = 0u64
+    let recurring = false
+    let title = ""
+    for t in s.tasks {
+        if !ids.contains(t.id) || t.status == "Done" { continue }
+        pending += t.subtasks.len()-done_count(t)
+        if t.recurrence != "" && !t.subtasks.is_empty() { recurring = true }
+        title = t.title.clone()
+    }
+    if pending == 0 && !recurring { return false }
+    let count = ids.len()
+    let label = if count == 1 { title.clone() } else { "$count ${s.tr("tasks")}" }
+    s.open("Complete tasks",[],[label],[])
+    s.completing = ids.clone()
+    s.pending = pending
+    s.allow_copy = recurring
+    s.copy_next = false
+    true
+}
+
+fn State.completion_choices(s: State) -> Vec<str> {
+    let parent = if s.completing.len() > 1 { s.tr("Complete parents only") } else { s.tr("Complete parent only") }
+    let choices = [parent,s.tr("Complete with subtasks"),s.tr("Cancel")]
+    if s.pending == 0 { return [s.tr("Complete"),s.tr("Cancel")] }
+    choices
+}
+
+fn completion_view(s: State, mut v: tui.View<str>) {
+    let th = v.theme()
+    let h = std.num.min(v.height(),14u16)
+    let w = std.num.min(v.width()-2,64u16)
+    let choices = s.completion_choices()
+    let title = "${s.tr("Complete")} · ${s.completing.len()}"
+    tui.kit.modal(mut v,"complete",title,width:.fixed(w),height:.fixed(h),border_color:accent(th),backdrop_alpha:160) { v =>
+        if h >= 12 { v.text(s.form[0],width:.Fill,height:.fixed(1),bold:true,foreground:th.text.foreground) }
+        if s.pending > 0 { v.text("${s.pending} ${s.tr("pending subtasks")}",width:.Fill,height:.fixed(1),foreground:th.warn.foreground) }
+        if h >= 13 { v.spacer(.Fill,.fixed(1)) }
+        for i in 0..choices.len() {
+            let on = s.offset == i
+            let mark = if on { "▸" } else { " " }
+            v.text("$mark ${choices[i]}",width:.Fill,height:.fixed(1),bold:on,background:if on { th.selected } else { th.overlay },foreground:if on { accent(th) } else { th.text.foreground })
+            v.on_click("complete:$i")
+        }
+        if s.allow_copy {
+            let mark = if s.copy_next { "☑" } else { "☐" }
+            v.text("$mark ${s.tr("Space · Copy checklist to next task")}",width:.Fill,height:.fixed(1),foreground:accent(th))
+            v.on_click("copy-next")
+        }
+        v.spacer(.Fill,.Fill)
+        v.text(if s.notice != "" { s.notice.clone() } else { s.tr("↑↓  Enter  Esc") },height:.fixed(1),foreground:th.quiet.foreground)
+    }
+}
+
+fn State.finish_tasks(mut s: State, db: Db, key: str) needs { SQLite } fails { Error } {
+    if key == "copy-next" { if s.allow_copy { s.copy_next = !s.copy_next }; return }
+    let i = std.num.parse_u64(key[9..]) ?? 2
+    if i+1 >= s.completion_choices().len() { s.dismiss(); return }
+    db.apply_many(s.completing,"status","Done",Completion { include_pending:i == 1, copy_checklist:s.copy_next })?
+    s.dismiss()
+    s.load(db)?
+    s.notice = s.tr("Completed · Ctrl+Z undo")
+}
+
+fn State.bulk_form(s: State) -> bool {
+    match s.mode {
+        "Selected tasks" | "Set status" | "Set priority" | "Set due date" | "Add tag" | "Remove tag" | "Delete selected tasks" => true,
+        _ => false
+    }
+}
+
+fn State.review_selection(mut s: State) {
+    s.review = true
+    s.review_top = 0
+    s.affected.clear()
+    let subs = 0u64
+    let notes = 0u64
+    let edges = 0u64
+    for t in s.tasks {
+        if !s.selection.contains(t.id) { continue }
+        s.affected.push("#${t.id}  ${t.title}")
+        subs += t.subtasks.len()
+        notes += t.notes.len()
+        edges += t.blocks.len()
+        for parent in t.blocked_by { if !s.selection.contains(parent) { edges += 1 } }
+    }
+    let deps = if edges == 1 { s.tr("Dependency") } else { s.tr("Dependencies") }
+    s.impact = "$subs ${s.tr(if subs == 1 { "Subtask" } else { "Subtasks" })}  ·  $notes ${s.tr(if notes == 1 { "Note" } else { "Notes" })}  ·  $edges $deps"
+}
+
+fn selection_view(mut s: State, mut v: tui.View<str>) {
+    let th = v.theme()
+    let deleting = s.mode == "Delete selected tasks"
+    let color = if deleting { th.danger.foreground } else { accent(th) }
+    let w = std.num.min(v.width()-2,70u16)
+    let h = std.num.min(v.height(),std.num.clamp(s.affected.len()+9,10u64,21u64).to_u16())
+    let rows = h.to_u64()-8
+    let first = std.num.min(s.review_top,std.num.max(s.affected.len(),rows)-rows)
+    s.review_top = first
+    let title = if deleting { "${s.tr("Delete")} ${s.affected.len()} ${s.tr(if s.affected.len() == 1 { "task" } else { "tasks" })}?" } else { "${s.affected.len()} ${s.tr("selected")}" }
+    tui.kit.modal(mut v,"review",title,width:.fixed(w),height:.fixed(h),border_color:color,backdrop_alpha:160) { v =>
+        v.scroll("affected",height:.fixed(rows.to_u16()),width:.Fill,offset_y:first.to_u32(),scrollbar:s.affected.len()>rows) { v =>
+            skip_rows(mut v,first)
+            let stop = std.num.min(first+rows,s.affected.len())
+            for i in first..stop { v.text(s.affected[i],width:.Fill,height:.fixed(1),foreground:th.text.foreground) }
+            skip_rows(mut v,s.affected.len()-stop)
+        }
+        v.text(if s.notice == "" { s.impact.clone() } else { s.notice.clone() },width:.Fill,height:.fixed(2),wrap:true,foreground:color)
+        v.spacer(.Fill,.Fill)
+        v.row(width:.Fill,height:.fixed(1)) { v =>
+            if deleting {
+                v.badge(s.tr(" y  Delete "),foreground:th.overlay,background:color,bold:true)
+                v.on_click("save")
+            } else { v.text("↑↓  PgUp/PgDn",foreground:accent(th)) }
+            v.spacer(.Fill,.fixed(1))
+            v.text(s.tr("Esc  Back"),foreground:th.text.foreground)
+            v.on_click("escape")
+        }
+    }
+}

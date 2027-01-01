@@ -1,0 +1,65 @@
+namespace rondo
+
+fn table_border(widths: Vec<u64>, left: str, middle: str, right: str) -> str {
+    let bars: Vec<str> = []
+    for n in widths { bars.push(std.text.repeat("─",n+2)) }
+    "$left${std.text.join(bars,middle)}$right"
+}
+
+// Measure terminal cells rather than UTF-8 bytes so mixed scripts line up.
+fn table_text(value: str, styled: bool) -> str {
+    let rows = value.split("\n")
+    let headers = rows[0].split("\t")
+    if headers.len() < 2 { return value.clone() }
+    let widths: Vec<u64> = []
+    for field in headers { widths.push(std.text.str_width(field)) }
+    for line in rows {
+        let fields = line.split("\t")
+        if fields.len() != widths.len() { continue }
+        for i in 0..fields.len() { widths[i] = std.num.max(widths[i],std.text.str_width(fields[i])) }
+    }
+    let out: Vec<str> = []
+    if styled { out.push(table_border(widths,"╭","┬","╮")) }
+    let border = if styled { "│ " } else { "" }
+    let separator = if styled { " │ " } else { "  " }
+    let closed = false
+    for row in 0..rows.len() {
+        let fields = rows[row].split("\t")
+        if fields.len() != widths.len() {
+            if styled && !closed { out.push(table_border(widths,"╰","┴","╯")); closed = true }
+            out.push(rows[row].clone())
+            continue
+        }
+        let cells: Vec<str> = []
+        for i in 0..widths.len() {
+            let extra = widths[i]-std.text.str_width(fields[i])
+            cells.push("${fields[i]}${std.text.repeat(" ",extra)}")
+        }
+        let text = std.text.join(cells,separator)
+        if styled && !closed {
+            let body = if row == 0 { "\u{1b}[1;36m$text\u{1b}[0m" } else { text.clone() }
+            out.push("$border$body │")
+            if row == 0 { out.push(table_border(widths,"├","┼","┤")) }
+        } else {
+            out.push(std.text.trim_end(text))
+            if row == 0 {
+                let bars: Vec<str> = []
+                for i in 0..widths.len() {
+                    let w = std.text.str_width(headers[i])
+                    bars.push("${std.text.repeat("-",w)}${std.text.repeat(" ",widths[i]-w)}")
+                }
+                out.push(std.text.trim_end(std.text.join(bars,separator)))
+            }
+        }
+    }
+    if styled && !closed { out.push(table_border(widths,"╰","┴","╯")) }
+    std.text.join(out,"\n")
+}
+
+test "plain and styled tables share cell widths" {
+    let sample = "ID\tTITLE\n1\t日本語\n20\tcafé"
+    assert table_text(sample,false) == "ID  TITLE\n--  -----\n1   日本語\n20  café"
+    let styled = table_text(sample,true)
+    assert styled.contains("╭────┬────────╮")
+    assert styled.contains("│ 1  │ 日本語 │")
+}

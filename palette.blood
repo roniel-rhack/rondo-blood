@@ -1,0 +1,105 @@
+namespace rondo
+
+struct Command { name: str, key: str, hint: str = "", rank: u64 = 0 }
+
+fn State.is_picker(s: State) -> bool {
+    match s.mode {
+        "Appearance" | "Commands" | "Quick actions" | "Filters" | "Group by" | "Selected tasks" | "Edit blockers" => true,
+        _ => false
+    }
+}
+fn State.menu(mut s: State, name: str) {
+    s.open(name,["Find"],[""],[])
+    if name == "Group by" { s.offset = s.group }
+    if name == "Filters" && s.tab != 3 { s.offset = s.filter_id }
+}
+
+fn State.commands(s: State) -> Vec<Command> {
+    let options: Vec<Command> = []
+    if s.mode == "Selected tasks" {
+        for item in ["Set status|bulk-status|s","Set priority|bulk-priority|P","Set due date|bulk-due|D","Add tag|bulk-tag|","Remove tag|bulk-untag|","Delete selected tasks|bulk-delete|d"] {
+            let parts = item.split("|")
+            options.push(Command { name:s.tr(parts[0]),key:parts[1].clone(),hint:parts[2].clone() })
+        }
+    }
+    let search = s.mode == "Commands"
+    if search || s.mode == "Quick actions" {
+        if s.tab != 3 {
+            for item in ["Quick add|quick|+","Full title|expand-title|x","Select range|visual|v","Edit description|describe|E","Due date|deadline|D","Recurrence|repeat|R","Edit blockers|edges|B","Dependency tree|tree|T","New task|newtask|a","Edit task|taskedit|e","Change status|cycle|s","Add subtask|sub|t","Task notes|notes|n","Dependencies|blocks|b","Log time|log|l","Filters|filters|f","Group by|groups|g","Filter by tag|tags|F4","Sort by title|title|A–Z","Sort by date|created|F1","Sort by due date|due|F2","Sort by priority|priority|F3"] {
+                let parts = item.split("|")
+                options.push(Command { name:s.tr(parts[0]),key:parts[1].clone(),hint:parts[2].clone() })
+            }
+        } else { options.push(Command { name:s.tr("New entry"),key:"new",hint:"a" }); options.push(Command { name:s.tr("New entry today"),key:"today-entry",hint:"A" }) }
+        for item in ["Maximize / restore panel|maximize|m","Widen list|wider|>","Narrow list|narrower|<","Appearance|appearance|L","Calendar|calendar|c","Heatmap|heatmap|F","Search|search|/","Journal|tab:3|Tab","Focus timer|timer|p","Statistics|stats|G","Export|export|X","Settings|settings|P","Undo|undo|Ctrl+Z","Keyboard shortcuts|help|?","Reload|reload|r"] {
+            let parts = item.split("|")
+            options.push(Command { name:s.tr(parts[0]),key:parts[1].clone(),hint:parts[2].clone() })
+        }
+    }
+    if search || s.mode == "Filters" {
+        for i in 0..FILTERS.len() {
+            let name = s.tr(FILTERS[i])
+            options.push(Command { name, key:"filter:$i",hint:if s.tab != 3 && i == s.filter_id { "✓  ${s.filter_counts[i]}" } else { "${s.filter_counts[i]}" } })
+        }
+    }
+    if search || s.mode == "Group by" {
+        for i in 0..GROUPS.len() {
+            let name = s.tr(GROUPS[i])
+            options.push(Command { name, key:"group:$i",hint:if i == s.group { "✓  ${s.tr("Group")}" } else { s.tr("Group") } })
+        }
+    }
+    if search || s.mode == "Appearance" {
+        for item in ["Automatic|theme:auto","Dark|theme:dark","Light|theme:light","High contrast|theme:high-contrast","English|lang:en","Español|lang:es"] {
+            let parts = item.split("|")
+            let key = parts[1]
+            let active = key == "theme:${s.look.theme}" || key == "lang:${s.look.language}"
+            let label = if key.starts_with("lang:") { s.tr("Language") } else { s.tr("Theme") }
+            let hint = if active { "✓  $label" } else { label.clone() }
+            options.push(Command { name:s.tr(parts[0]),key:key.clone(),hint })
+        }
+    }
+    let q = std.text.lower(s.form[0].trim())
+    if q == "" && !s.readonly { return options }
+    let out: Vec<Command> = []
+    for item in options {
+        if s.readonly && writes(item.key) { continue }
+        if q == "" { out.push(item.clone()); continue }
+        let p = score(std.text.lower("${item.name} ${item.hint} ${item.key}"),q)
+        if p > 0 { out.push(Command { rank:10000-p,..item.clone() }) }
+    }
+    out.sort_by_key { item => item.rank }
+    out
+}
+
+fn picker(mut s: State, mut v: tui.View<str>) {
+    let th = v.theme()
+    let w = std.num.min(v.width()-2u16,60u16)
+    let h = std.num.min(v.height()-2u16,17u16)
+    let rows = h.to_u64()-7
+    let links = s.linking != ""
+    let opts = if links { s.link_options() } else { s.commands() }
+    let count = opts.len()
+    if s.offset >= count { s.offset = 0 }
+    let start = start_at(s.offset,rows,count)
+    let current = if count == 0 { 0u64 } else { s.offset+1 }
+    let title = if links { "${s.tr(s.linking)}  ·  ${s.link_ids.len()} ${s.tr("selected")}" } else if s.mode == "Selected tasks" { "${s.tr("Selected tasks")}  ·  ${s.selection.len()}" } else { s.tr(s.mode) }
+    let placeholder = s.tr("Type to filter…")
+    let caption = if links && w < 47 { "${s.tr(s.linking)} · ${s.link_ids.len()} ✓" } else if s.mode == "Selected tasks" { title.clone() } else { "$title    $current/$count" }
+    tui.kit.modal(mut v,"picker",caption,width:.fixed(w),height:.fixed(h),border_color:accent(th),backdrop_alpha:160) { v =>
+        s.input.sync_scroll(w-4,1)
+        tui.text_input(mut v,"query",mut s.input,placeholder,width:.Fill,height:.fixed(1),foreground:th.text.foreground,background:th.raised,placeholder_color:th.quiet.foreground)
+        v.spacer(.Fill,.fixed(1))
+        if count == 0 { v.text(s.tr("No matches"),foreground:th.quiet.foreground) }
+        for i in start..std.num.min(start+rows,count) {
+            let on = s.offset == i
+            let row = opts[i]
+            v.row(width:.Fill,height:.fixed(1),background:if on { th.selected } else { th.overlay }) { v =>
+                v.text(if on { "▸ " } else { "  " },foreground:accent(th))
+                v.text(row.name,width:.Fill,height:.fixed(1),bold:on,foreground:if on { accent(th) } else { th.text.foreground })
+                v.text(" ${row.hint} ",foreground:th.quiet.foreground)
+            }
+            v.on_click(if links { row.key.clone() } else { "pick:${row.key}" })
+        }
+        v.spacer(.Fill,.Fill)
+        v.text(if s.notice != "" { s.tr(s.notice) } else if s.mode == "Selected tasks" { s.tr("Tab  Review selection") } else if links { s.tr(if w < 46 { "Space ±   Enter ✓   Esc" } else { "Space toggle   Enter apply   Esc cancel" }) } else if w < 47 { "↑↓  Enter  Esc" } else { s.tr("↑↓  Move    Enter  Select    Esc  Back") },height:.fixed(1),foreground:th.quiet.foreground)
+    }
+}

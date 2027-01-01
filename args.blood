@@ -1,0 +1,91 @@
+namespace rondo
+
+struct Args {
+    words: Vec<str> = []
+    flags: Map<str,str> = Map.new()
+    meta: Map<str,str> = Map.new()
+    tags: Vec<str> = []
+}
+
+fn Args.has(a: Args, key: str) -> bool { a.flags.contains(key) }
+fn Args.flag(a: Args, key: str, fallback: str = "") -> str { a.flags.get(key) ?? fallback.clone() }
+fn Args.word(a: Args, i: u64) -> str { a.words.get_cloned(i) ?? "" }
+fn Args.json(a: Args) -> bool { a.has("json") || a.flag("format") == "json" }
+fn Args.require(a: Args, i: u64) -> str fails { Error } {
+    let text = a.word(i)
+    if text.trim() == "" { fail err("Missing argument for ${a.word(0)}") }
+    text
+}
+fn Args.put(mut a: Args, key: str, value: str) {
+    let _ = a.flags.insert(key.clone(),value.clone())
+}
+fn Args.metadata(mut a: Args, input: str) fails { Error } {
+    let kv = std.text.splitn(input,"=",2)
+    if kv.len() < 2 || kv[0].trim() == "" { fail err("Expected metadata key=value") }
+    let _ = a.meta.insert(kv[0].trim().clone(),kv[1].clone())
+}
+
+fn parse(args: Vec<str>) -> Args fails { Error } {
+    let a = Args {}
+    let skip = false
+    let literal = false
+    for i in 0..args.len() {
+        if skip { skip = false; continue }
+        let x = args[i]
+        if literal || !x.starts_with("-") { a.words.push(x.clone()); continue }
+        if x == "--" { literal = true; continue }
+        let parts = std.text.splitn(x,"=",2)
+        let k = match parts[0] {
+            "-q" => "quiet", "-y" => "force", "-h" => "help",
+            _ => if x.starts_with("--") { parts[0][2..].clone() } else { fail err("Unknown option $x") }
+        }
+        match k {
+            "fuzzy" | "read-only" | "json" | "quiet" | "no-color" | "help" | "force" | "cascade" | "clear-due" | "clear-blocks" | "overdue" | "hidden" | "project" | "journal" => {
+                if parts.len() == 1 || toggle_value(parts[1])? { a.put(k,"true") }
+                else { let _ = a.flags.remove(k) }
+            }
+            "lang" | "theme" | "interval" | "priority" | "tags" | "tag" | "desc" | "title" | "meta" | "blocks" | "due" | "recur" | "status" | "sort" | "due-before" | "due-after" | "search" | "limit" | "format" | "date" | "days" | "duration" | "task-id" | "note" | "output" => {
+                let value = if parts.len() == 2 { parts[1].clone() } else {
+                    skip = true
+                    args.get_cloned(i+1) ?? fail err("Missing value for $x")
+                }
+                if k == "meta" { a.metadata(value)? }
+                if k == "tag" { for tag in value.split(",") { a.tags.push(tag.clone()) } }
+                a.put(k,value)
+            }
+            _ => fail err("Unknown option $x")
+        }
+    }
+    if a.has("json") && a.has("format") { fail err("--json and --format cannot be used together") }
+    if a.word(0) == "journal" {
+        match a.word(1) {
+            "del" | "rm" => a.words[1] = "delete",
+            "add" | "show" | "list" | "hide" | "edit" | "delete" => (),
+            _ => {
+                let body = std.text.join(a.words.slice(1,a.words.len())," ")
+                a.words = ["journal","add",body]
+            }
+        }
+    }
+    if a.word(0) == "del" || a.word(0) == "rm" { a.words[0] = "delete" }
+    if a.has("help") { return a }
+    let cmd = a.word(0)
+    let op = a.word(1)
+    if cmd == "journal" && op == "add" && a.words.len() > 3 {
+        let body = std.text.join(a.words.slice(2,a.words.len())," ")
+        a.words = ["journal","add",body]
+    }
+    if a.has("interval") && !((cmd == "recur" && op == "set") || ((cmd == "add" || cmd == "edit") && a.has("recur"))) { fail err("--interval requires recurrence") }
+    let max: u64 = match cmd {
+        "list" | "stats" | "export" | "batch" => 1,
+        "add" | "edit" | "show" | "delete" | "skill" | "completion" | "focus" => 2,
+        "status" => 3,
+        "config" => match op { "set" => 4, "get" => 3, _ => 2 },
+        "subtask" | "note" | "timelog" => match op { "summary" => 2, "list" => 3, "edit" => 5, _ => 4 },
+        "journal" => match op { "list" => 2, "edit" => 4, _ => 3 },
+        "recur" => if op == "clear" || op == "preview" { 3 } else { 4 },
+        _ => std.u64.MAX
+    }
+    if a.words.len() > max { fail err("Too many arguments for $cmd") }
+    a
+}

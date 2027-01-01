@@ -1,0 +1,127 @@
+namespace rondo
+
+test "quick capture, indexed search, filters and grouping" {
+    provide { SQLite, std.sys.Host } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        let s = State { cfg:Config {} }
+        s.load(db)?
+        s.handle(db,"","quick")?
+        s.form[0] = "Review #42 #team !p4 due:mañana recur:monthly"
+        s.handle(db,"","save")?
+        assert s.tasks[0].title == "Review #42"
+        assert s.tasks[0].due_date == shift_date(s.today,1)
+        assert s.tasks[0].recurrence == "monthly" && s.tasks[0].tags[0] == "team"
+        let _ = db.write(parse(["add","Other","--priority","low","--meta","repo=saturn"])?)?
+        let _ = db.write(parse(["note","add","1","Pegasus"])?)?
+        let _ = db.write(parse(["subtask","add","1","Install xyz"])?)?
+        let _ = db.write(parse(["journal","Special entry"])?)?
+        s.load(db)?
+        for query in ["pegasus","xyz","team","rvw"] {
+            s.query = query.clone()
+            s.refresh()
+            assert s.length() == 1 && s.tasks[0].id == 1
+        }
+        s.query = "saturn"
+        s.refresh()
+        assert s.length() == 1 && s.tasks[0].id == 2
+        s.handle(db,"","filter:5")?
+        assert s.length() == 1 && s.tasks[0].id == 1
+        s.handle(db,"","filter:0")?
+        s.handle(db,"","group:1")?
+        assert s.tasks[0].id == 1 && s.bands[1].label == "Low"
+        s.handle(db,"","tab:3")?
+        s.query = "special"
+        s.refresh()
+        assert s.length() == 1
+        s.query = "absent"
+        s.refresh()
+        assert s.length() == 0
+    }
+}
+
+test "bulk history is atomic, bounded and restores cascaded changes" {
+    provide { SQLite } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        let _ = db.write(parse(["add","One","--tags","work","--due","2028-01-31","--recur","monthly"])?)?
+        let _ = db.write(parse(["add","Two","--blocks","1"])?)?
+        let _ = db.write(parse(["subtask","add","1","It's ready"])?)?
+        let _ = db.write(parse(["note","add","2","Details"])?)?
+        let original = db.scalar(TASKS)?
+        db.apply_many([1],"link","2") ?? ()
+        db.apply_many([2],"link","1") ?? ()
+        assert db.scalar("select count(*) from task_dependencies")? == "1"
+        db.apply_many([1,999],"priority","Urgent") ?? ()
+        assert db.scalar(TASKS)? == original
+        db.apply_many([1,2],"tag","owner's")?
+        db.apply_many([1,2],"status","Done")?
+        assert db.tasks()?[0].due_date == "2028-02-29"
+        db.apply_many([1,2],"delete","")?
+        assert db.tasks()?.len() == 1
+        db.undo()?
+        assert db.tasks()?.len() == 3
+        db.undo()?
+        assert db.scalar("select count(*) from tags where name='owner''s'")? == "2"
+        db.undo()?
+        assert db.scalar(TASKS)? == original
+        for i in 0..52u64 { let _ = db.write(parse(["edit","1","--title","Step $i"])?,true)? }
+        assert db.scalar("select count(distinct step) from undo_log")? == "50"
+        for _ in 0..50u64 { db.undo()? }
+        assert db.scalar("select title from tasks where id=1")? == "Step 1"
+    }
+}
+
+test "localized native views work with read-only keys and narrow screens" {
+    provide { SQLite, std.sys.Host } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        let _ = db.write(parse(["add","Example","--due","2028-01-31","--recur","monthly"])?)?
+        let s = State { cfg:Config {} }
+        s.load(db)?
+        s.handle(db,"","repeat")?
+        assert s.repeat_hint().contains("29")
+        s.dismiss()
+        s.readonly = true
+        db.exec("pragma query_only=on")?
+        s.handle(db,"","lang:es")?
+        let app = tui.TestApp.new<str>(130,32)
+        for theme in ["light","dark","high-contrast","auto"] {
+            s.handle(db,"","theme:$theme")?
+            let _ = app.draw { v => draw(mut s,mut v) }
+            assert !app.contains("VISTAS") && app.contains("LECTURA")
+            assert app.contains("Tareas") && app.contains("Detalle")
+            assert s.list_width(130) == 52
+        }
+        s.handle(db,"","filters")?
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("Filtros") && app.contains("Vencidas")
+        assert s.commands()[1].hint == "✓  1" && s.offset == 1
+        s.handle(db,"","pick:filter:1")?
+        assert s.mode == "" && s.length() == 1
+        for item in s.tasks {
+            assert item.title == "Example"
+        }
+        for key in ["new","timer","undo","status","toggle:0","bulk-delete","edges","settings"] {
+            s.handle(db,"",key)?
+            assert s.mode == "" && s.notice == "Modo de solo lectura"
+        }
+        for w in [30u16,50u16,80u16,128u16] {
+            app.resize(w,if w == 30 { 10 } else { 22 })
+            for key in ["calendar","stats","heatmap","palette","appearance","groups","tree","help","export"] {
+                s.handle(db,"",key)?
+                let _ = app.draw { v => draw(mut s,mut v) }
+                s.handle(db,"","escape")?
+            }
+        }
+        s.handle(db,"","calendar")?
+        s.calendar = "2028-01-31"
+        let _ = s.calendar_key(terminal.KEY_PAGE_DOWN)
+        assert s.calendar == "2028-02-29"
+        s.open_day("2028-02-29")
+        assert s.tab == 3 && s.mode == "" && s.days.is_empty()
+    }
+}

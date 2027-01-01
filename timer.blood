@@ -1,0 +1,45 @@
+namespace rondo
+
+@derive(Copy) struct Timer {
+    kind: u64 = 0
+    cycle: u64 = 0
+    id: i64 = 0
+    deadline: u64 = 0
+    left: u64 = 0
+    finished: bool = false
+}
+fn Timer.label(t: Timer, spanish: bool = false) -> str {
+    let phase = match t.kind { 1 => "Break", 2 => "Long break", _ => "Focus" }
+    if t.id > 0 { return "${translate(phase,spanish)}   ${pad(t.left/60)}:${pad(t.left%60)}" }
+    if t.finished { return translate(if t.kind == 0 { "Start break" } else { "Start focus" },spanish) }
+    "Start focus"
+}
+
+fn State.begin_timer(mut s: State, db: Db, now: u64) needs { SQLite } fails { Error } {
+    let f = s.cfg.focus
+    let t = s.timer
+    let kind: u64 = if t.finished && t.kind == 0 { if t.cycle == 0 { 2 } else { 1 } } else { 0 }
+    let mins = match kind { 1 => f.short_break_duration_min, 2 => f.long_break_duration_min, _ => f.work_duration_min }
+    let ns = mins * 60000000000
+    let id = if kind == 0 && s.tab != 3 && s.index < s.length() { s.tasks[s.index].id } else { 0u64 }
+    let pos = if kind == 0 { t.cycle + 1 } else { 0u64 }
+    db.exec("insert into focus_sessions(task_id,duration,started_at,kind,cycle_pos) values($id,$ns,$NOW,$kind,$pos)")?
+    s.timer = Timer { id: SQLite.last(db.handle), deadline: now+ns, left: mins*60, kind: kind, cycle: t.cycle }
+}
+
+fn State.tick(mut s: State, db: Db, now: u64) needs { SQLite, std.sys.Stdio } fails { Error } {
+    if s.timer.id == 0 { return }
+    if now < s.timer.deadline { s.timer.left = (s.timer.deadline-now+999999999)/1000000000; return }
+    db.changed("update focus_sessions set completed_at=$NOW where id=${s.timer.id} and completed_at is null")?
+    s.timer.finished = true
+    s.timer.id = 0
+    s.timer.left = 0
+    if s.cfg.focus.sound { std.sys.Stdio.write_err_bytes("\u{7}") ?? () }
+    if s.mode == "Cancel session" { s.mode = "" }
+    if s.timer.kind == 0 {
+        s.timer.cycle = (s.timer.cycle+1)%s.cfg.focus.long_break_interval
+        s.progress = db.progress(s.cfg.focus.daily_goal)?
+        if s.cfg.focus.auto_start_break { s.begin_timer(db,now)?; return }
+    }
+    s.notice = "Session finished. Enter to continue or Esc to stop."
+}

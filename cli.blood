@@ -1,0 +1,199 @@
+namespace rondo
+
+@derive(std.Json) struct SubRow { id: u64, title: str, done: bool, position: u64 }
+@derive(std.Json) struct LogRow { id: u64, duration: str, @std.Json(omit_empty) note: str, date: str }
+@derive(std.Json) struct Summary { task_id: u64, task_title: str, duration: str }
+@derive(std.Json) struct DayRow { id: u64, date: str, entry_count: u64, hidden: bool }
+@derive(std.Json) struct DayDetail { date: str, entries: Vec<Entry> }
+
+fn Db.list_tasks(db: Db, a: Args, c: Config) -> str needs { SQLite } fails { Error } {
+    let tasks = db.tasks()?
+    let cmd = a.word(0)
+    if cmd == "list" {
+        let items = filtered(tasks,a,db.today()?)?
+        if a.json() { return std.json.encode_pretty(items) }
+        let out = "ID\tSTATUS\tPRIORITY\tTITLE\tDUE\tTAGS"
+        for t in items {
+            let tags = std.text.join(t.tags,", ")
+            out.push("\n${t.id}\t${t.status}\t${t.priority}\t${t.title}\t${display(t.due_date,c.date_format)}\t$tags")
+        }
+        return out
+    }
+    if cmd == "timelog" && a.word(1) == "summary" {
+        let n = limit_value(a.flag("days","7"),100000)?
+        let rows: Vec<Summary> = []
+        let out = "ID\tTASK\tTOTAL"
+        let total: u64 = 0
+        for t in tasks {
+            let ns = std.num.parse_u64(db.scalar("select sum(duration) from time_logs where task_id=${t.id} and logged_at>=strftime('%Y-%m-%dT%H:%M:%SZ','now','-$n days')")?) ?? 0
+            if ns == 0 { continue }
+            total += ns
+            rows.push(Summary { task_id: t.id, task_title: t.title.clone(), duration: elapsed(ns) })
+            out.push("\n${t.id}\t${t.title}\t${elapsed(ns)}")
+        }
+        out.push("\nGrand total ($n days): ${elapsed(total)}")
+        return if a.json() { std.json.encode_pretty(rows) } else { out }
+    }
+    let id = number(a.require(if cmd == "show" { 1 } else { 2 })?)?
+    for t in tasks {
+        if t.id != id { continue }
+        if cmd == "show" { return if a.json() { std.json.encode_pretty(t) } else { details(t,c) } }
+        if cmd == "subtask" {
+            let out = "ID\tDONE\tTITLE"
+            let rows: Vec<SubRow> = []
+            for x in t.subtasks {
+                out.push("\n${x.id}\t${x.completed}\t${x.title}")
+                rows.push(SubRow { id: x.id, title: x.title.clone(), done: x.completed, position: x.position })
+            }
+            return if a.json() { std.json.encode_pretty(rows) } else { out }
+        }
+        if cmd == "note" {
+            if a.json() { return std.json.encode_pretty(t.notes) }
+            let out = "ID\tDATE\tNOTE"
+            for x in t.notes { out.push("\n${x.id}\t${display(x.created_at,c.datetime_format)}\t${x.body}") }
+            return out
+        }
+        let out = "ID\tDATE\tDURATION\tNOTE"
+        let rows: Vec<LogRow> = []
+        for x in t.time_logs {
+            out.push("\n${x.id}\t${display(x.logged_at,c.date_format)}\t${x.duration}\t${x.note}")
+            rows.push(LogRow { id: x.id, date: display(x.logged_at,"2006-01-02"), duration: x.duration.clone(), note: x.note.clone() })
+        }
+        let ns = std.num.parse_u64(db.scalar("select sum(duration) from time_logs where task_id=$id")?) ?? 0
+        out.push("\nTotal: ${elapsed(ns)}")
+        return if a.json() { std.json.encode_pretty(rows) } else { out }
+    }
+    fail err("Task #$id not found")
+}
+
+fn Db.list_days(db: Db, a: Args, c: Config) -> str needs { SQLite } fails { Error } {
+    let showing = a.word(1) == "show"
+    let day = day_value(if showing { a.word(2) } else { a.flag("date") },db.today()?)?
+    let notes = db.journal()?
+    let rows: Vec<DayRow> = []
+    let out = "ID\tDATE\tENTRIES\tHIDDEN"
+    for d in notes {
+        if (showing || a.has("date")) && d.date != day { continue }
+        if showing {
+            if a.json() { return std.json.encode_pretty(DayDetail { date: day.clone(), entries: d.entries.clone() }) }
+            let text = "Date: ${display(day,c.date_format)}"
+            for x in d.entries { text.push("\n#${x.id}  ${display(x.created_at,c.time_format)}  ${x.body}") }
+            return text
+        }
+        if d.hidden && !a.has("hidden") { continue }
+        rows.push(DayRow { id: d.id, date: d.date.clone(), entry_count: d.entries.len(), hidden: d.hidden })
+        out.push("\n${d.id}\t${display(d.date,c.date_format)}\t${d.entries.len()}\t${d.hidden}")
+    }
+    if showing {
+        fail err("No journal note found for $day")
+    }
+    if a.json() { std.json.encode_pretty(rows) } else { out }
+}
+
+fn Db.report(db: Db, a: Args, c: Config) -> str needs { SQLite } fails { Error } {
+    if a.word(0) == "stats" {
+        let info = Stats { tasks: counts(db.tasks()?), focus: db.progress(c.focus.daily_goal)? }
+        return if a.json() { std.json.encode_pretty(info) } else { stats_text(info.tasks,info.focus) }
+    }
+    match a.word(1) {
+        "status" => {
+            let p = db.progress(c.focus.daily_goal)?
+            let day = Daily { date: db.today()?, today: p.today, goal: p.goal, streak_days: p.streak_days }
+            if a.json() { std.json.encode(day) } else { "${day.date}    Today  ${p.today} / ${p.goal}    Streak  ${p.streak_days} days" }
+        }
+        "stats" => {
+            let days = db.history(limit_value(a.flag("days","7"),100000)?,false)?
+            if a.json() { return std.json.encode_pretty(days) }
+            let out = "DATE\tSESSIONS"
+            for d in days.keys_view() { out.push("\n${display(d,c.date_format)}\t${days.get(d) ?? 0}") }
+            out
+        }
+        "start" => {
+            let ns = duration(a.flag("duration","${c.focus.work_duration_min}m"))?
+            let task = if a.has("task-id") { number(a.flag("task-id"))? } else { 0u64 }
+            db.exec("insert into focus_sessions(task_id,duration,started_at,completed_at,cycle_pos) values($task,$ns,$NOW,$NOW,1)")?
+            let id = SQLite.last(db.handle)
+            if a.has("quiet") { "$id" } else { "Recorded focus session #$id (${elapsed(ns)})" }
+        }
+        _ => fail err("Use focus start, status or stats")
+    }
+}
+
+fn configure(a: Args, mut c: Config, root: str) -> str needs { std.sys.Fs } fails { Error } {
+    match a.word(1) {
+        "get" => return c.value(a.require(2)?)?,
+        "list" => {
+            if a.json() { return std.json.encode_pretty(c) }
+            let text = "KEY\tVALUE"
+            for key in KEYS { text.push("\n$key\t${c.value(key)?}") }
+            return text
+        }
+        "set" => c.set(a.require(2)?,a.require(3)?)?,
+        "reset" => c = Config {},
+        _ => fail err("Use config list, get, set or reset")
+    }
+    c.save(root)?
+    if a.has("quiet") { "" } else { "Settings saved" }
+}
+
+fn save_export(db: Db, a: Args) -> str needs { SQLite, std.sys.Fs } fails { Error } {
+    let format = a.flag("format","md")
+    if format != "md" && format != "markdown" && format != "json" && format != "full-json" && format != "ndjson" { fail err("Expected md, json, full-json or ndjson") }
+    let days = if a.has("journal") { db.journal()? } else { [] }
+    let data = if format == "full-json" || format == "ndjson" { db.full_export(days,format == "ndjson")? } else { exported(db.tasks()?,days,a) }
+    if !a.has("output") { return data }
+    let path = a.flag("output")
+    let parts = path.split("/")
+    let basename = std.text.lower(parts[parts.len()-1])
+    if basename.starts_with("todo.db") || basename == "config.json" || basename == "appearance.json" { fail err("Choose a different export file") }
+    std.sys.Fs.write_atomic(path,std.bytes.of_str(data)) catch { std.sys.IoError { .. } => fail err("Cannot write $path") }
+    if a.has("quiet") { "" } else { "Exported to $path" }
+}
+
+fn execute(db: Db, a: Args, mut c: Config, root: str) -> str needs { SQLite, std.sys.Fs, std.sys.Env } fails { Error } {
+    let cmd = a.word(0)
+    let op = a.word(1)
+    if a.has("help") || cmd == "help" { return HELP }
+    if cmd == "completion" { return completion(op)? }
+    if cmd == "skill" { return install_skill(a)? }
+    if cmd == "config" { return configure(a,mut c,root)? }
+    if cmd == "stats" || cmd == "focus" { return db.report(a,c)? }
+    if cmd == "recur" && op == "preview" { return db.preview(a)? }
+    if cmd == "export" { return save_export(db,a)? }
+    if cmd == "list" || cmd == "show" || ((cmd == "subtask" || cmd == "note" || cmd == "timelog") && (op == "list" || op == "summary")) {
+        return db.list_tasks(a,c)?
+    }
+    if cmd == "journal" && (op == "list" || op == "show") { return db.list_days(a,c)? }
+    let out = db.write(a)?
+    if a.has("quiet") && cmd != "add" { "" } else { out }
+}
+
+fn destructive(a: Args) -> bool {
+    let cmd = a.word(0)
+    cmd == "delete" || (cmd == "config" && a.word(1) == "reset") || ((cmd == "subtask" || cmd == "note" || cmd == "journal") && a.word(1) == "delete")
+}
+
+@derive(std.Json) struct Request { cmd: str, args: Vec<str> = [] }
+@derive(std.Json) struct Answer { cmd: str, ok: bool, @std.Json(omit_empty) error: str = "" }
+
+fn batch(db: Db, input: str, mut c: Config, root: str) -> str needs { SQLite, std.sys.Fs, std.sys.Env } {
+    let rows: Vec<Answer> = []
+    for line in input.lines() {
+        if line.trim() == "" { continue }
+        let req = std.json.decode<Request>(line) catch { std.json.Bad { .. } => {
+            rows.push(Answer { cmd: line.clone(), ok: false, error: "Invalid JSON" })
+            continue
+        }}
+        let words: Vec<str> = [req.cmd.clone()]
+        for word in req.args { words.push(word.clone()) }
+        let result = try {
+            let a = parse(words)?
+            if a.word(0) == "batch" { fail err("Cannot nest batch commands") }
+            if destructive(a) && !a.has("force") { fail err("Use --force in batch") }
+            let _ = execute(db,a,mut c,root)?
+            Answer { cmd: req.cmd.clone(), ok: true }
+        } catch { Error { message } => Answer { cmd: req.cmd.clone(), ok: false, error: message.clone() } }
+        rows.push(result)
+    }
+    std.json.encode_pretty(rows)
+}

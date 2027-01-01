@@ -1,0 +1,144 @@
+namespace rondo
+
+fn State.select_row(mut s: State, toggle: bool) {
+    if s.tab == 3 || s.index >= s.tasks.len() { return }
+    let id = s.tasks[s.index].id
+    if !s.selection.contains(id) { s.selection.push(id) }
+    else if toggle { s.selection.retain { other => other != id } }
+}
+
+fn Db.link(db: Db, id: u64, blocker: u64, add: bool) needs { SQLite } fails { Error } {
+    if !add { db.changed("delete from task_dependencies where task_id=$id and blocked_by=$blocker")?; return }
+    let cycle = db.scalar("with recursive chain(id) as (values($id) union select task_id from task_dependencies join chain on blocked_by=chain.id) select 1 from chain where id=$blocker")?
+    if cycle != "" { fail err("Circular dependency with task #$blocker") }
+    db.exec("insert or ignore into task_dependencies(task_id,blocked_by) values($id,$blocker)")?
+}
+
+fn Db.apply_many(db: Db, ids: Vec<u64>, op: str, value: str, completion: Completion = Completion {}) needs { SQLite } fails { Error } {
+    if ids.is_empty() { fail err("Select at least one task") }
+    db.exec("begin immediate")?
+    errdefer { db.exec("rollback") ?? () }
+    db.capture()?
+    for id in ids {
+        match op {
+            "delete" => db.changed("delete from tasks where id=$id")?,
+            "status" => { let _ = db.status(id,value,completion)? },
+            "priority" => db.changed("update tasks set priority=${choice(value,PRIORITY)?},updated_at=$NOW where id=$id")?,
+            "due" => {
+                let date = if value.trim() == "" { "null" } else { quote(day_value(value.trim(),db.today()?)?) }
+                db.changed("update tasks set due_date=$date,updated_at=$NOW where id=$id")?
+            },
+            "tag" | "untag" => {
+                let tag = quote(value.trim())
+                if value.trim() == "" { fail err("Enter a tag") }
+                if op == "untag" { db.exec("delete from tags where task_id=$id and name=$tag")? }
+                else { db.exec("insert into tags(task_id,name) select $id,$tag where not exists(select 1 from tags where task_id=$id and name=$tag)")? }
+                db.changed("update tasks set updated_at=$NOW where id=$id")?
+            },
+            "link" | "unlink" => db.link(id,number(value)?,op == "link")?,
+            _ => fail err("Invalid bulk action")
+        }
+    }
+    db.finish_capture()?
+    db.exec("commit")?
+}
+
+fn State.manage(mut s: State, db: Db, key: str) needs { SQLite } fails { Error } {
+    if s.tab == 3 || s.index >= s.tasks.len() { fail err("Select a task first") }
+    let t = s.tasks[s.index]
+    let id = t.id
+    let n = s.selection.len()
+    match key {
+        "select" => { s.right = false; s.notes = false; s.select_row(true) },
+        "visual" => {
+            s.right = false; s.notes = false
+            if s.visual { s.selection.clear() } else { s.select_row(false) }
+            s.visual = !s.visual
+        },
+        "edges" => { s.menu("Edit blockers"); s.start_links() },
+        "bulk" if n > 0 => s.menu("Selected tasks"),
+        "bulk-priority" => s.open("Set priority",["Priority"],["High"],["priority"]),
+        "bulk-status" => s.open("Set status",["Status"],["Done"],["status"]),
+        "bulk-tag" => s.open("Add tag",["Tag"],[""],["tag"]),
+        "bulk-untag" => s.open("Remove tag",["Tag"],[""],["untag"]),
+        "bulk-delete" => { s.open("Delete selected tasks",[],[""],["delete"]); s.review_selection() },
+        "bulk-due" => s.open("Set due date",["Date  ·  blank clears"],[""],["due"]),
+        "deadline" => s.open("Due date",["Date  ·  blank clears"],[t.due_date.clone()],["edit","$id"]),
+        "describe" => s.open("Edit description",["Description"],[t.description.clone()],["edit","$id"],0),
+        "repeat" => {
+            let freq = if t.recurrence == "" { "weekly" } else { t.recurrence.clone() }
+            let interval = db.scalar("select max(1,recur_interval) from tasks where id=$id")?
+            s.open("Recurrence",["Repeat","Every  ·  interval"],[freq,interval],["edit","$id"])
+        },
+        _ => fail err("Select tasks with Space or v")
+    }
+}
+
+fn next_due(due: str, freq: u64, interval: u64) -> str fails { Error } {
+    let date = std.time.parse_date(due) catch { std.Malformed {} => fail err("Invalid due date") }
+    if interval == 0 || interval > 999 { fail err("Use an interval from 1 to 999") }
+    let n = interval.to_i64()
+    let next = match freq {
+        1 => std.time.add_days(date,n), 2 => std.time.add_days(date,n*7),
+        3 => std.time.add_months(date,n), 4 => std.time.add_months(date,n*12),
+        _ => fail err("Invalid recurrence")
+    }
+    if next.year > 9999 { fail err("Next date is outside the supported range") }
+    std.time.format_date(next)
+}
+
+fn State.tree(s: State, mut d: Document, id: u64, depth: u64, mut seen: Vec<u64>) {
+    let prefix = std.text.repeat("  ",depth)
+    if seen.contains(id) { d.add("$prefix↳ #$id  ·  ${s.tr("see above")}","quiet"); return }
+    if depth > 24 { d.add("$prefix…  #$id","quiet"); return }
+    seen.push(id)
+    for t in s.catalog {
+        if t.id != id { continue }
+        let mark = if t.status == "Done" { "✓" } else if depth == 0 { "◆" } else { "└─" }
+        d.add("$prefix$mark  #$id  ${t.title}",if depth == 0 { "heading" } else if t.status == "Done" { "done" } else { "" },"jump:$id")
+        for next in t.blocked_by { s.tree(mut d,next,depth+1,mut seen) }
+        break
+    }
+}
+
+fn Db.intervals(db: Db) -> Map<str,u64> needs { SQLite } fails { Error } {
+    let raw = db.scalar("select json_group_object(id,max(1,recur_interval)) from tasks where recur_freq>0")?
+    std.json.decode<Map<str,u64>>(raw) catch { std.json.Bad { .. } => fail err("Invalid recurrence interval") }
+}
+
+@derive(std.Json) struct Upcoming { id: u64, title: str, frequency: str, interval: u64, next_due: str }
+fn Db.preview(db: Db, a: Args) -> str needs { SQLite } fails { Error } {
+    let id = if a.words.len() > 2 { number(a.word(2))? } else { 0u64 }
+    let intervals = db.intervals()?
+    let today = db.today()?
+    let rows: Vec<Upcoming> = []
+    let text = "ID\tTITLE\tFREQUENCY\tINTERVAL\tNEXT DUE"
+    for t in db.tasks()? {
+        if t.recurrence == "" || (id > 0 && id != t.id) || (id == 0 && t.status == "Done") { continue }
+        let n = intervals.get("${t.id}") ?? 1
+        let freq = choice(t.recurrence,REPEAT)?
+        let date = if t.due_date == "" { next_due(today,freq,n)? } else { next_due(t.due_date,freq,n)? }
+        text.push("\n${t.id}\t${t.title}\t${t.recurrence}\t$n\t$date")
+        rows.push(Upcoming { id:t.id,title:t.title.clone(),frequency:t.recurrence.clone(),interval:n,next_due:date })
+    }
+    if id > 0 && rows.is_empty() { fail err("No recurrence for task #$id") }
+    if a.json() { std.json.encode_pretty(rows) } else { text }
+}
+
+fn State.repeat_hint(s: State, width: u64 = 80) -> str {
+    if s.index >= s.tasks.len() || s.form[0] == "none" { return "" }
+    let t = s.tasks[s.index]
+    let n = std.num.parse_u64(s.form[1]) ?? 0
+    let date = next_due(if t.due_date == "" { s.today.clone() } else { t.due_date.clone() },choice(s.form[0],REPEAT) ?? 0,n) ?? "—"
+    if width < 58 { return "↻ ${s.tr("Next due")}  $date" }
+    let base = if t.due_date == "" { s.tr("today") } else { t.due_date.clone() }
+    "↻  ${s.tr("On completion")}   $base  →  ${s.tr("Next due")}  ${display(date,s.cfg.date_format,s.look.language == "es")}"
+}
+
+fn State.task_repeat_hint(s: State) -> str {
+    let due = day_value(s.form[3].trim(),s.today) ?? return s.tr("Invalid due date")
+    let id = s.action.word(1)
+    let n = if s.original[5] == s.form[5] { s.intervals.get(id) ?? 1 } else { 1u64 }
+    let next = next_due(due,choice(s.form[5],REPEAT) ?? 0,n) ?? "—"
+    "↻ ${s.tr("Creates next task on completion")}   $due → $next"
+}

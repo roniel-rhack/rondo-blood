@@ -1,0 +1,115 @@
+namespace rondo
+
+struct State {
+    cfg: Config
+    look: Appearance = Appearance {}
+    intervals: Map<str,u64> = Map.new()
+    readonly: bool = false
+    calendar: str = ""
+    section: u64 = 0
+    catalog: Vec<Task> = []
+    journal: Vec<Day> = []
+    search_index: Vec<str> = []
+    day_index: Vec<str> = []
+    week: str = ""
+    filter_id: u64 = 1
+    bands: Vec<Band> = []
+    folded: Vec<str> = []
+    results: u64 = 0
+    journal_count: u64 = 0
+    group: u64 = 0
+    visual: bool = false
+    selection: Vec<u64> = []
+    filter_counts: [u64;10] = [0;10]
+    tasks: Vec<Task> = []
+    days: Vec<Day> = []
+    today: str = ""
+    progress: Progress = Progress {}
+    totals: Totals = Totals {}
+    tab: u64 = 1
+    notes: bool = false
+    index: u64 = 0
+    child: u64 = 0
+    right: bool = false
+    hidden: bool = false
+    sort: str = "created"
+    query: str = ""
+    tag: str = ""
+    labels: Vec<str> = []
+    review: bool = false
+    review_top: u64 = 0
+    affected: Vec<str> = []
+    impact: str = ""
+    completing: Vec<u64> = []
+    pending: u64 = 0
+    allow_copy: bool = false
+    copy_next: bool = false
+    drafts: Vec<Draft> = []
+    original: Vec<str> = []
+    problem: str = ""
+    invalid: u64 = 0
+    linking: str = ""
+    link_ids: Vec<u64> = []
+    link_id: u64 = 0
+    picking_date: bool = false
+    maximized: bool = false
+    mode: str = ""
+    form: Vec<str> = []
+    notice: str = ""
+    timer: Timer = Timer {}
+    fields: Vec<str> = []
+    action: Args = Args {}
+    input: tui.TextInputState = tui.TextInputState.single_line()
+    edit_rows: u64 = 5
+    edit_width: u64 = 60
+    multiline: u64 = 99
+    field: u64 = 0
+    offset: u64 = 0
+    detail_cache: Document = Document { width: 0 }
+    detail_auto: bool = true
+    detail_offset: u64 = 0
+    original_query: str = ""
+    logged: Map<str,str> = Map.new()
+    focus_date: str = ""
+    history: Map<str,u64> = Map.new()
+}
+
+fn State.load(mut s: State, db: Db) needs { SQLite } fails { Error } {
+    s.detail_cache.width = 0
+    s.detail_auto = true
+    s.today = db.today()?
+    let all = db.tasks()?
+    s.totals = counts(all)
+    s.intervals = db.intervals()?
+    let sums = db.scalar("select json_group_object(task_id,ns) from (select task_id,sum(duration) ns from time_logs group by task_id)")?
+    let durations = std.json.decode<Map<str,u64>>(sums) catch { std.json.Bad { .. } => fail err("Invalid time logs") }
+    s.logged.clear()
+    for id in durations.keys_view() { let _ = s.logged.insert(id.clone(),elapsed(durations.get(id) ?? 0)) }
+    s.progress = db.progress(s.cfg.focus.daily_goal)?
+    s.labels.clear()
+    for t in all { for tag in t.tags { if !s.labels.contains(tag) { s.labels.push(tag.clone()) } } }
+    s.catalog = move all
+    s.week = shift_date(s.today,7)
+    s.search_index.clear()
+    s.filter_counts = [0;10]
+    for t in s.catalog {
+        s.search_index.push(task_index(t))
+        let due = bucket(t,s.today,s.week)
+        for i in 0..FILTERS.len() { if in_filter(t,i,due) { s.filter_counts[i] += 1 } }
+    }
+    s.journal = db.journal()?
+    s.day_index.clear()
+    for d in s.journal {
+        let text = d.date.clone()
+        for x in d.entries { text.push(" ${x.body}") }
+        s.day_index.push(std.text.lower(text))
+    }
+    s.refresh()
+}
+
+fn State.length(s: State) -> u64 { if s.tab == 3 { s.days.len() } else { s.tasks.len() } }
+fn State.children(s: State) -> u64 {
+    if s.index >= s.length() { return 0 }
+    if s.tab == 3 { return s.days[s.index].entries.len() }
+    if s.notes { s.tasks[s.index].notes.len() } else { s.tasks[s.index].subtasks.len() }
+}

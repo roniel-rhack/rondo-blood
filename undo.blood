@@ -1,0 +1,58 @@
+namespace rondo
+
+// Triggers record just the modified rows, including FK cascades. The log and
+// triggers live on this connection only. A transaction is one undo step.
+const UNDO_TABLES: [str;8] = ["tasks","subtasks","tags","task_notes","time_logs","task_dependencies","journal_entries","journal_notes"]
+
+fn Db.prepare_undo(db: Db) needs { SQLite } fails { Error } {
+    db.exec("create temp table undo_state(enabled,step,version);
+        insert into undo_state values(0,0,null);
+        create temp table undo_log(seq integer primary key,step integer,sql text);
+        create index temp.history_step on undo_log(step)")?
+    for table in UNDO_TABLES {
+        let raw = db.scalar("select json_group_array(name) from pragma_table_info('$table')")?
+        let names = std.json.decode<Vec<str>>(raw) catch { std.json.Bad { .. } => fail err("Invalid schema") }
+        let columns = "rowid"
+        let values = "quote(old.rowid)"
+        for name in names {
+            let ident = name.replace("\"","\"\"")
+            columns.push(",\"$ident\"")
+            values.push("||','||quote(old.\"$ident\")")
+        }
+        let prefix = "when (select enabled from undo_state) begin insert into undo_log(step,sql) select step,"
+        let suffix = " from undo_state; end;"
+        let undo_delete = quote("insert into $table($columns) values(")
+        let undo_update = quote("update $table set ($columns)=(")
+        db.exec("create temp trigger added_$table after insert on main.$table $prefix
+            'delete from $table where rowid='||new.rowid $suffix
+            create temp trigger removed_$table before delete on main.$table $prefix
+            $undo_delete||$values||')' $suffix
+            create temp trigger changed_$table before update on main.$table $prefix
+            $undo_update||$values||') where rowid='||new.rowid $suffix")?
+    }
+}
+
+fn Db.capture(db: Db) needs { SQLite } fails { Error } {
+    if db.scalar("select 1 from sqlite_temp_master where name='undo_state'")? == "" { db.prepare_undo()? }
+    let version = db.scalar("pragma data_version")?
+    db.exec("delete from undo_log where (select version from undo_state) != $version;
+        update undo_state set enabled=1,step=step+1,version=$version")?
+}
+
+fn Db.finish_capture(db: Db) needs { SQLite } fails { Error } {
+    db.exec("update undo_state set enabled=0;
+        delete from undo_log where step <= (select step-50 from undo_state)")?
+}
+
+fn Db.undo(db: Db) needs { SQLite } fails { Error } {
+    db.exec("begin immediate")?
+    errdefer { db.exec("rollback") ?? () }
+    let version = db.scalar("select version from undo_state")?
+    let step = db.scalar("select max(step) from undo_log")?
+    if step == "" { fail err("Nothing to undo") }
+    if version != db.scalar("pragma data_version")? { fail err("Database changed in another session. Undo is unavailable.") }
+    db.exec("pragma defer_foreign_keys=on")?
+    let changes = db.scalar("select group_concat(sql,';') from (select sql from undo_log where step=$step order by seq desc)")?
+    db.exec(changes)?
+    db.exec("delete from undo_log where step=$step; update undo_state set step=$step-1; commit")?
+}

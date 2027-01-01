@@ -1,0 +1,180 @@
+namespace rondo
+test "terminal layout and form navigation" {
+    provide { SQLite, std.sys.Host } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        let _ = db.write(parse(["add","Prepare the release","--priority","urgent","--due","today","--tags","dev,release","--desc","A **multi-line** description\nwith a few more details."])?)?
+        let _ = db.write(parse(["subtask","add","1","Run tests"])?)?
+        let s = State { cfg: Config {} }
+        s.load(db)?
+        let app = tui.TestApp.new<str>(104,22)
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("RonDO")
+        assert app.contains("Prepare the release")
+        assert app.contains("Run tests")
+        assert app.contains("A multi-line description")
+        assert app.click(12,0) is .Some(_)
+        app.resize(46,14)
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("Tasks")
+        assert !app.contains("Details")
+        s.handle(db,"","right")?
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("Details")
+        app.resize(80,24)
+        s.handle(db,"","newtask")?
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("New task")
+        assert app.contains("Enter  Save")
+        assert s.modal_key(terminal.KEY_TAB,0) == "redraw"
+        assert s.field == 1
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("Enter  newline") && app.contains("Ctrl+S")
+        s.dismiss()
+        for action in ["help","stats","settings","tags","blocks","export","search"] {
+            s.handle(db,"",action)?
+            let _ = app.draw { v => draw(mut s,mut v) }
+            if action != "search" { assert app.contains(s.mode) }
+            s.handle(db,"","escape")?
+        }
+    }
+}
+
+test "journal dates, live filters and scrolling retain the selected item" {
+    provide { SQLite, std.sys.Host } {
+        assert day_label("2027-02-05","2027-02-05","Jan 02, 2006") == "Today, Feb 05"
+        assert day_label("2027-02-04","2027-02-05","2006-01-02") == "Yesterday, 02-04"
+        assert day_label("2026-11-18","2027-02-05","2006-01-02") == "2026-11-18"
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        let _ = db.write(parse(["add","Write documentation","--tags","docs"])?)?
+        let _ = db.write(parse(["add","Fix UI"])?)?
+        let _ = db.write(parse(["journal","# Today\n- Visit **Café**"])?)?
+        for i in 0..20 { let _ = db.write(parse(["subtask","add","1","Step $i"])?)? }
+        let app = tui.TestApp.new<str>(84,16)
+        let s = State { cfg: Config {} }
+        s.load(db)?
+        s.handle(db,"","search")?
+        let _ = s.input.paste("wrdoc")
+        let action = s.sync_text()
+        s.handle(db,"",action)?
+        assert s.length() == 1 && s.tasks[0].id == 1
+        s.handle(db,"","save")?
+        s.handle(db,"","right")?
+        s.handle(db,"","up")?
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("Step 19")
+        s.handle(db,"","page-up")?
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert !app.contains("Step 19")
+        s.handle(db,"","tab:3")?
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("Today,")
+        assert app.contains("Visit Café")
+        app.resize(36,12)
+        s.handle(db,"","settings")?
+        for i in 0..s.fields.len() {
+            let _ = app.draw { v => draw(mut s,mut v) }
+            assert app.contains("${i+1}/11")
+            let _ = s.modal_key(terminal.KEY_TAB,0)
+        }
+    }
+}
+
+test "soft wrapping preserves subtask content across save, edit and resize" {
+    provide { SQLite, std.sys.Host } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        let _ = db.write(parse(["add","Parent"])?)?
+        let s = State { cfg: Config {} }
+        s.load(db)?
+        let app = tui.TestApp.new<str>(80,24)
+        s.handle(db,"","sub")?
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert s.field == s.multiline && s.edit_rows > 1
+        let blank = wrap_text("abc\n\n",30,5)
+        assert blank.rows.len() == 3 && blank.row == 2 && blank.col == 0
+        let content = "First paragraph ${std.text.repeat("café 東京 🧭 ",32)}\n\nLast paragraph"
+        let _ = s.input.paste(content)
+        let _ = s.sync_text()
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("Last paragraph")
+        assert s.modal_key(terminal.KEY_PAGE_UP,0) == "redraw"
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("First paragraph")
+        let before = s.input.caret()
+        let _ = s.modal_key(terminal.KEY_DOWN,0)
+        assert s.input.caret() > before
+        app.resize(36,14)
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert s.edit_width == 29
+        assert s.input.text() == content
+        s.handle(db,"","save")?
+        assert s.tasks[0].subtasks[0].title == content
+        s.handle(db,"","right")?
+        s.handle(db,"","edit")?
+        assert s.field == s.multiline
+        let _ = s.modal_key('j',terminal.MOD_CTRL)
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert s.input.text() == "$content\n"
+        let _ = s.modal_key('A',0)
+        s.handle(db,"","save")?
+        assert s.tasks[0].subtasks[0].title == "$content\nA"
+    }
+}
+
+test "scrolling a long description and a long list keeps the viewport bounded" {
+    provide { SQLite, std.sys.Host } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        for i in 0..50 { let _ = db.write(parse(["add","Task $i"])?)? }
+        let body = std.text.repeat("Line that will wrap across the details panel\n",300)
+        let _ = db.write(parse(["add","Newest","--desc","${body}End of description"])?)?
+        let app = tui.TestApp.new<str>(80,24)
+        let s = State { cfg: Config {} }
+        s.load(db)?
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("1/51") && !app.contains("End of description")
+        s.handle(db,"","right")?
+        s.handle(db,"","detail-end")?
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("End of description")
+        s.handle(db,"","left")?
+        s.handle(db,"","last")?
+        s.handle(db,"","next-row")?
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("51/51") && app.contains("Task 0") && !app.contains("Newest")
+        s.handle(db,"","first")?
+        s.handle(db,"","prev-row")?
+        assert s.index == 0
+    }
+}
+
+test "task metadata aligns with titles and gaps stay outside the click target" {
+    provide { SQLite, std.sys.Host } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        for i in 0..13u64 { let _ = db.write(parse(["add","Task $i","--tags","tag$i"])?)? }
+        let s = State { cfg:Config {} }
+        s.load(db)?
+        let app = tui.TestApp.new<str>(60,41)
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.row(4).contains("Task 12")
+        assert app.row(5).contains("         #tag12")
+        assert app.row(6).contains(std.text.repeat(" ",50))
+        assert app.click(12,4) is .Some(_) && app.click(12,5) is .Some(_)
+        assert app.click(12,6) is .None
+        assert app.row(7).contains("Task 11")
+        s.handle(db,"","last")?
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.row(37).contains("Task 0") && app.row(38).contains("#tag0")
+        app.resize(60,14)
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.row(10).contains("Task 1") && app.row(11).contains("Task 0")
+    }
+}

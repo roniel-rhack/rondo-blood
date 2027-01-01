@@ -1,0 +1,218 @@
+namespace rondo
+
+const SHORTCUTS: str = """
+NAVIGATION
+: / .              Commands / quick actions
++                  Quick add · #tag !p3 due:tmrw
+f / g              Filters / group
+Tab / Shift+Tab    Next / previous tab
+1 / 2              List / details
+j k / ↓ ↑          Move selection
+PgUp / PgDn        Scroll details
+Home / End         Start / end of focused panel
+< > / m            Resize / maximize panel
+x                  Expand task title
+z / Z              Fold group / expand all
+/                  Live search
+Esc                Back / clear filters
+F1 F2 F3           Created / due / priority
+F4                 Filter by tag
+TASKS AND JOURNAL
+a e d              Add / edit / delete
+Space / v          Select rows / extend selection
+Enter / Esc        Bulk actions / clear selection
+E D R              Description / deadline / repeat
+B / T              Edit blockers / dependency tree
+s                  Cycle status / toggle subtask
+t                  Add subtask
+n                  Toggle task notes
+b                  Jump to dependency
+l                  Log time
+h / H              Hide day / show hidden days
+Ctrl+Z             Undo up to 50 actions
+TOOLS
+p / P              Focus timer / settings
+L                  Theme / language
+G / X              Statistics / export
+c / F              Calendar / focus heatmap
+[ / ]              Previous / next section
+J / K              Next / previous journal day
+r                  Reload data
+? / q              Help / quit
+FORMS
+Tab / Shift+Tab    Next / previous field
+← →                Select value
+a / A in journal   Selected day / today
+Ctrl+T             Calendar in date fields
+Ctrl+D             Discard draft
+Enter / Ctrl+J     New line in long text
+Ctrl+S             Save form
+Esc                Back / preserve draft
+"""
+
+fn info(mut s: State, mut v: tui.View<str>, rows: u64, width: u64) {
+    let th = v.theme()
+    let d = Document { width }
+    if s.mode == "Full title" {
+        d.add(s.tasks[s.index].title)
+    } else if s.mode == "Dependency tree" {
+        let seen: Vec<u64> = []
+        s.tree(mut d,s.tasks[s.index].id,0,mut seen)
+    } else if s.mode == "Statistics" || s.mode == "Heatmap" {
+        s.dashboard(mut d)
+    } else { d.add(if s.look.language == "es" { SHORTCUTS_ES } else { SHORTCUTS }) }
+    let y = std.num.min(s.offset,std.num.max(rows,d.lines.len())-rows)
+    s.offset = y
+    v.scroll("info",width:.Fill,height:.Fill,offset_y:y.to_u32(),scrollbar:d.lines.len() > rows) { v =>
+        for line in d.lines {
+            let heading = line.kind == "heading" || (line.text != "" && line.text == std.text.upper(line.text))
+            if line.kind == "bar" || line.kind == "completion" {
+                let p = s.progress
+                let amount = if line.kind == "bar" { p.today*1000/std.num.max(p.goal,1u64) } else { s.totals.done*1000/std.num.max(1u64,s.totals.total) }
+                v.progress(permille:std.num.min(1000u64,amount).to_u16(),foreground:accent(th),track_color:th.border)
+            } else {
+                v.text(line.text,width:.Fill,height:.fixed(1),bold:heading,foreground:if heading { accent(th) } else if line.kind == "done" { th.ok.foreground } else if line.kind == "quiet" { th.quiet.foreground } else if (choice(line.kind,PRIORITY) ?? 9) < 4 { priority_color(th,line.kind) } else { th.text.foreground })
+                if line.action != "" { v.on_click(line.action.clone()) }
+            }
+        }
+    }
+}
+
+fn choices(s: State, mut v: tui.View<str>, rows: u64) {
+    let th = v.theme()
+    let opts = s.choices()
+    let start = start_at(s.offset,rows,opts.len())
+    if opts.is_empty() { v.text(s.tr("No dependencies"),foreground:th.quiet.foreground) }
+    for i in start..std.num.min(start+rows,opts.len()) {
+        let text = ""
+        if s.mode == "Filter by tag" {
+            text = if i == 0 { s.tr("All tags") } else { "#${s.labels[i-1]}" }
+        } else {
+            let t = s.tasks[s.index]
+            let n = t.blocked_by_detail.len()
+            let b = if i < n { t.blocked_by_detail[i].clone() } else { t.blocks_detail[i-n].clone() }
+            let label = if i < n { "Blocked by" } else { "Blocks" }
+            text = "${s.tr(label)}   #${b.id}   ${b.title}   ·   ${s.tr(b.status)}"
+        }
+        let mark = if i == s.offset { "▸" } else { " " }
+        v.text("$mark $text",width:.Fill,height:.fixed(1),bold:s.offset == i,foreground:if i == s.offset { accent(th) } else { th.text.foreground },background:if i == s.offset { th.selected } else { th.overlay })
+        v.on_click(opts[i].clone())
+    }
+    v.spacer(.Fill,.Fill)
+}
+
+fn editor(mut s: State, mut v: tui.View<str>, rows: u64, width: u64) {
+    let th = v.theme()
+    let multiline = s.field == s.multiline
+    let inline_error = s.problem != "" && rows >= 4
+    let available = if inline_error { rows-1 } else { rows }
+    let extra = if multiline { std.num.min(available-1,if s.fields.len() < 3 { 8u64 } else { 6u64 }) } else { 0u64 }
+    let gap = available >= s.fields.len()*2+extra-1
+    let page = if gap { s.fields.len() } else { available-extra }
+    let start = start_at(s.field,page,s.fields.len())
+    let opts = s.options()
+    let labels = if s.mode == "Quick add" { 6u64 } else if width < 48 { 10u64 } else { 25u64 }
+    for i in start..std.num.min(start+page,s.fields.len()) {
+        if gap && i > start { v.spacer(.Fill,.fixed(1)) }
+        let selected = i == s.field
+        if selected && multiline {
+            textarea(mut s,mut v,width,1+extra)
+            if inline_error && s.invalid == i { v.text("⚠ ${s.problem}",width:.Fill,height:.fixed(1),foreground:th.danger.foreground) }
+            continue
+        }
+        let h = 1u16
+        v.row(width:.Fill,height:.fixed(h),gap:1) { v =>
+            let name = if width < 48 { s.tr(s.fields[i]).split("  ·  ")[0].clone() } else { s.tr(s.fields[i]) }
+            v.text(name,width:.fixed(labels.to_u16()),height:.fixed(1),foreground:if s.problem != "" && s.invalid == i { th.danger.foreground } else if selected { accent(th) } else { th.quiet.foreground },bold:selected)
+            v.on_click("field:$i")
+            if s.fields[i] == "Blocked by" || s.fields[i] == "Blocks" {
+                v.text("› ${s.relation_summary(s.form[i])}",width:.Fill,height:.fixed(1),foreground:accent(th),background:if selected { th.selected } else { th.overlay })
+                v.on_click("field:$i")
+            } else if selected && opts.is_empty() {
+                s.input.sync_scroll((width-labels-1).to_u16(),h)
+                tui.text_input(mut v,"editor",mut s.input,"…",width:.Fill,height:.fixed(h),foreground:th.text.foreground,background:th.selected,placeholder_color:th.quiet.foreground)
+            } else if selected {
+                v.text("‹  ${s.tr(s.form[i])}  ›",width:.Fill,foreground:accent(th),background:th.selected,bold:true)
+                v.on_click("choose")
+            } else {
+                let val = if s.form[i] == "" { "—" } else if option_field(s.fields[i]) { s.tr(s.form[i]) } else { s.form[i].clone() }
+                v.text(val,width:.Fill,height:.fixed(1),foreground:th.text.foreground)
+                v.on_click("field:$i")
+            }
+        }
+        if inline_error && s.invalid == i { v.text("⚠ ${s.problem}",width:.Fill,height:.fixed(1),foreground:th.danger.foreground) }
+    }
+    v.spacer(.Fill,.Fill)
+}
+
+fn dialog(mut s: State, mut v: tui.View<str>) {
+    if s.mode == "Complete tasks" { completion_view(s,mut v); return }
+    if s.review { selection_view(mut s,mut v); return }
+    if s.mode == "Calendar" || s.picking_date { calendar_view(s,mut v); return }
+    if s.linking != "" || s.is_picker() { picker(mut s,mut v); return }
+    let th = v.theme()
+    let w = std.num.min(v.width().to_u64()-2,74u64)
+    let form = !s.fields.is_empty()
+    let confirm = !form && !s.form.is_empty()
+    let list = s.mode == "Dependencies" || s.mode == "Filter by tag"
+    let extra = if s.multiline < s.fields.len() && s.fields.len() < 3 { 8u64 } else if s.multiline < s.fields.len() { 6u64 } else { 0u64 }
+    let desired = if s.mode == "Full title" { std.num.clamp(wrap_text(s.tasks[s.index].title,w-5,0).rows.len(),2u64,15u64) }
+        else if s.mode == "Quick add" { 5u64 }
+        else if s.mode == "Recurrence" { 6u64 }
+        else if form { std.num.min(s.fields.len()*2+extra, std.num.max(v.height().to_u64(),11u64)-10) }
+        else if confirm { 3u64 }
+        else if list { std.num.min(14u64,s.choices().len()) }
+        else { 20u64 }
+    let height = std.num.min(v.height().to_u64(),std.num.max(9u64,desired+7))
+    let rows = height-7
+    let color = if confirm { th.danger.foreground } else { accent(th) }
+    let caption = if s.bulk_form() { "${s.tr(s.mode)}  ·  ${s.selection.len()} ${s.tr("selected")}" } else if s.mode == "New entry" { "${s.tr(s.mode)}  ·  ${s.form[1]}" } else if form { "${s.tr(s.mode)}    ${s.field+1}/${s.fields.len()}" } else { s.tr(s.mode) }
+    tui.kit.modal(mut v,"dialog",caption,width:.fixed(w.to_u16()),height:.fixed(height.to_u16()),border_color:color,backdrop_alpha:155) { v =>
+        if s.mode == "Quick add" && rows >= 4 {
+            editor(mut s,mut v,1,w-4)
+        } else if form { editor(mut s,mut v,rows,w-4) }
+        else if confirm {
+            v.text(s.form[0],width:.Fill,height:.Fill,wrap:true,foreground:th.text.foreground)
+        } else if list { choices(s,mut v,rows) }
+        else { info(mut s,mut v,rows,w-5) }
+        if s.mode == "Quick add" && rows >= 4 {
+            let preview = s.quick_summary().split("\n")
+            if preview.len() == 2 {
+                v.text(preview[0],width:.Fill,height:.fixed(1),foreground:th.text.foreground,bold:true)
+                v.text(preview[1],width:.Fill,height:.fixed(1),foreground:accent(th))
+            } else if s.problem == "" { v.text(preview[0],width:.Fill,height:.fixed(1),foreground:th.quiet.foreground) }
+            v.spacer(.Fill,.Fill)
+        }
+        let hint = if s.problem != "" && (rows < 4 || s.mode == "Quick add" || s.invalid != s.field) { s.problem.clone() }
+            else if w < 46 && s.notice == "Draft restored · Ctrl+D discard" { s.tr("Draft restored") }
+            else if s.notice != "" { s.tr(s.notice) }
+            else if s.mode == "Recurrence" { s.repeat_hint(w-4) }
+            else if s.field == s.multiline && w < 48 { s.tr("Enter  newline") }
+            else if s.mode == "Quick add" && rows < 4 { s.quick_summary().replace("\n"," · ") }
+            else if s.relation_field() { s.tr(if s.field == 6 { "These tasks must finish before this one." } else { "These tasks depend on this one." }) }
+            else if s.date_field() { s.tr(if w < 40 { "Ctrl+T  Calendar" } else { "Ctrl+T  Choose from calendar" }) }
+            else if s.field < s.fields.len() && s.fields[s.field] == "Repeat" && s.form[s.field] != "none" { s.task_repeat_hint() }
+            else { "" }
+        v.text(hint,width:.Fill,height:.fixed(1),foreground:if s.problem != "" { th.danger.foreground } else if s.notice != "" { th.warn.foreground } else { accent(th) })
+        if s.date_field() { v.on_click("date-picker") }
+        v.divider()
+        v.row(width:.Fill,height:.fixed(1),gap:2) { v =>
+            if confirm {
+                v.badge(s.tr(" y  Confirm "),foreground:th.overlay,background:color,bold:true)
+                v.on_click("save")
+            } else if form {
+                v.badge(s.tr(if s.relation_field() { " Enter  Choose " } else if s.field == s.multiline { " Ctrl+S  Save " } else { " Enter  Save " }),foreground:th.overlay,background:color,bold:true)
+                v.on_click(if s.relation_field() { "links" } else { "save" })
+                if w >= 48 {
+                    let hint = if s.bulk_form() { "Tab  Review selection" } else if s.relation_field() { "Ctrl+S  Save" } else if s.mode == "Quick add" { "Ctrl+D  Discard" } else if s.field == s.multiline && w >= 66 { "Enter  newline   PgUp/PgDn  move" } else if s.field == s.multiline { "Enter  newline" } else if s.fields.len() == 1 && s.options().is_empty() { "" } else if s.options().is_empty() { "Tab  next field" } else { "← →  choose" }
+                    v.text(s.tr(hint),foreground:th.quiet.foreground)
+                }
+            } else {
+                v.text(s.tr(if list { "↑ ↓  Enter  Select" } else { "↑ ↓  Scroll" }),foreground:color)
+            }
+            v.spacer(.Fill,.fixed(1))
+            v.text(if w < 36 { "Esc" } else { s.tr("Esc  Back") },foreground:th.text.foreground)
+            v.on_click("escape")
+        }
+    }
+}

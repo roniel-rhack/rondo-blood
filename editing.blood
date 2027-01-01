@@ -1,0 +1,135 @@
+namespace rondo
+
+struct Draft {
+    key: str
+    original: Vec<str>
+    values: Vec<str>
+    field: u64
+    caret: u64
+}
+
+fn same_values(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn State.draft_key(s: State) -> str {
+    if s.fields.is_empty() { return "" }
+    match s.mode {
+        "Quick add" | "New task" | "Edit task" | "Edit description" | "New subtask" | "Edit subtask" |
+        "New note" | "Edit note" | "Edit entry" | "Log time" => "${s.mode}/${std.text.join(s.action.words,"/")}",
+        "New entry" => "journal/${s.original[1]}",
+        _ => ""
+    }
+}
+
+fn State.resume_draft(mut s: State) {
+    let key = s.draft_key()
+    if key == "" { return }
+    for draft in s.drafts {
+        if draft.key != key || !same_values(s.original,draft.original) { continue }
+        s.form = draft.values.clone()
+        s.field = draft.field
+        let caret = draft.caret
+        s.reset_input()
+        while s.input.caret() > caret {
+            let before = s.input.caret()
+            let _ = s.input.handle_key(tui.KeyEvent { code:terminal.KEY_LEFT,mods:0 })
+            if s.input.caret() >= before { break }
+        }
+        s.notice = "Draft restored · Ctrl+D discard"
+        break
+    }
+}
+
+fn State.close_editor(mut s: State, keep: bool) {
+    let key = s.draft_key()
+    let changed = key != "" && !same_values(s.original,s.form)
+    if key != "" { s.drafts.retain { draft => draft.key != key } }
+    if keep && changed {
+        s.drafts.push(Draft { key,original:s.original.clone(),values:s.form.clone(),field:s.field,caret:s.input.caret() })
+    }
+    let quick = s.mode == "Quick add"
+    s.dismiss()
+    if keep && changed { s.notice = s.tr(if quick { "Draft preserved · + to resume" } else { "Draft preserved · reopen to resume" }) }
+}
+
+fn date_problem(value: str, es: bool) -> str {
+    let format = translate("Use YYYY-MM-DD, e.g. 2027-02-28",es)
+    if value.len() != 10 { return format }
+    for i in 0..10u64 {
+        if i == 4 || i == 7 { if value.byte(i) != 45 { return format } }
+        else if !std.text.is_ascii_digit(value.byte(i)) { return format }
+    }
+    let month = std.num.parse_u64(value[5..7]) ?? 0
+    if month < 1 || month > 12 { return translate("Month must be between 01 and 12",es) }
+    let date = std.time.parse_date("${value[0..7]}-01") catch { std.Malformed {} => return translate("Invalid year",es) }
+    let days = std.time.days_in_month(date.year,date.month)
+    let name = translate(std.time.month_long(date.month),es)
+    if es { "$name de ${date.year} tiene $days días · 01–$days" } else { "$name ${date.year} has $days days · 01–$days" }
+}
+
+fn State.date_field(s: State) -> bool {
+    if s.field >= s.fields.len() { return false }
+    s.fields[s.field] == "Date" || s.fields[s.field].starts_with("Date  ·") || s.fields[s.field].starts_with("Due date  ·")
+}
+
+fn State.field_problem(s: State, i: u64) -> str {
+    let val = s.form[i].trim()
+    let name = s.fields[i]
+    let es = s.look.language == "es"
+    if s.mode == "Settings" {
+        let cfg = s.cfg.clone()
+        cfg.set(KEYS[i],val) catch { Error { message } => return s.tr(message) }
+    } else if s.mode == "Quick add" {
+        let _ = quick_task(val,s.today,es) catch { Error { message } => return s.tr(message) }
+    } else if name == "Date" || name.starts_with("Date  ·") || name.starts_with("Due date  ·") {
+        if val == "" && name == "Date" { return s.tr("Date is required") }
+        let _ = day_value(val,s.today) catch { Error { .. } => return date_problem(val,es) }
+    } else if name.starts_with("Metadata") {
+        let _ = std.json.decode<Map<str,str>>(val) catch { std.json.Bad { .. } => return s.tr("Use a JSON object with string values") }
+    } else if name.starts_with("Duration") {
+        let _ = duration(val) catch { Error { .. } => return s.tr("Use a duration such as 1h30m") }
+    } else if name.starts_with("Every") && s.form[0] != "none" {
+        let _ = limit_value(val,999) catch { Error { .. } => return s.tr("Use an interval from 1 to 999") }
+    } else if val == "" {
+        match name {
+            "Title" => return s.tr("Title is required"),
+            "Entry" => return s.tr("Entry is required"),
+            "Note" if s.mode != "Log time" => return s.tr("Note is required"),
+            "Tag" => return s.tr("Enter a tag"),
+            "File path" => return s.tr("Choose a file name"),
+            _ => ()
+        }
+    }
+    ""
+}
+
+fn State.validate(mut s: State) -> bool {
+    for i in 0..s.fields.len() {
+        let message = s.field_problem(i)
+        if message == "" { continue }
+        if s.field != i { s.field = i; s.reset_input() }
+        s.invalid = i
+        s.problem = message
+        return false
+    }
+    s.problem = ""
+    true
+}
+
+fn State.correct(mut s: State) {
+    s.notice = ""
+    if s.problem != "" && s.invalid == s.field { s.problem = s.field_problem(s.field) }
+}
+
+fn State.quick_summary(s: State) -> str {
+    if s.form[0].trim() == "" { return s.tr("Review #work !p3 due:tmrw recur:weekly") }
+    let a = quick_task(s.form[0],s.today,s.look.language == "es") catch { Error { message } => return s.tr(message) }
+    let out = s.tr(a.flag("priority"))
+    if a.has("due") { out.push("   ◷ ${a.flag("due")}") }
+    if a.has("recur") && a.flag("recur") != "none" { out.push("   ↻ ${s.tr(a.flag("recur"))}") }
+    for tag in a.flag("tags").split(",") { if tag != "" { out.push("   #$tag") } }
+    "${a.word(1)}\n$out"
+}

@@ -1,0 +1,241 @@
+namespace rondo
+
+fn option_field(name: str) -> bool {
+    match name {
+        "Status" | "Priority" | "Repeat" | "Include journal" | "Sound" | "Auto-start break" => true,
+        _ => false
+    }
+}
+
+fn State.options(s: State) -> Vec<str> {
+    if s.field >= s.fields.len() { return [] }
+    match s.fields[s.field] {
+        "Status" => ["Pending","In Progress","Done"],
+        "Priority" => ["Low","Medium","High","Urgent"],
+        "Repeat" => ["none","daily","weekly","monthly","yearly"],
+        "Format" => ["md","json","full-json","ndjson"],
+        "Include journal" | "Sound" | "Auto-start break" => ["true","false"],
+        _ => []
+    }
+}
+
+fn State.choices(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.mode == "Filter by tag" {
+        out.push("tag:")
+        for tag in s.labels { out.push("tag:$tag") }
+    } else if s.mode == "Dependencies" && s.index < s.tasks.len() {
+        let t = s.tasks[s.index]
+        for id in t.blocked_by { out.push("jump:$id") }
+        for id in t.blocks { out.push("jump:$id") }
+    }
+    out
+}
+
+fn State.sync_text(mut s: State) -> str {
+    s.form[s.field] = s.input.text()
+    s.correct()
+    if s.is_picker() { s.offset = 0; return "redraw" }
+    if s.mode == "Search" {
+        s.index = 0
+        s.query = s.form[0].clone()
+        return "filter"
+    }
+    if s.mode == "Export" { s.action = Args {} }
+    "redraw"
+}
+
+fn State.modal_key(mut s: State, code: u32, mods: u8) -> str {
+    if code == terminal.KEY_ESCAPE { return "escape" }
+    if s.mode == "Full title" && code == 'x' { return "escape" }
+    if s.review {
+        if code == 'y' && s.mode == "Delete selected tasks" { return "save" }
+        if code == 'n' || code == terminal.KEY_TAB { return "escape" }
+        let step = if code == terminal.KEY_PAGE_DOWN || code == terminal.KEY_PAGE_UP { 5u64 } else { 1u64 }
+        if code == terminal.KEY_DOWN || code == 'j' || code == terminal.KEY_PAGE_DOWN { s.review_top = std.num.min(s.affected.len(),s.review_top+step) }
+        if code == terminal.KEY_UP || code == 'k' || code == terminal.KEY_PAGE_UP { s.review_top -= std.num.min(s.review_top,step) }
+        return "redraw"
+    }
+    if s.mode == "Complete tasks" {
+        let n = s.completion_choices().len()
+        if code == terminal.KEY_ENTER { return "complete:${s.offset}" }
+        if code == ' ' { return "copy-next" }
+        if code == terminal.KEY_DOWN || code == terminal.KEY_TAB || code == 'j' { s.offset = (s.offset+1)%n }
+        if code == terminal.KEY_UP || code == 'k' { s.offset = (s.offset+n-1)%n }
+        return "redraw"
+    }
+    if s.bulk_form() && code == terminal.KEY_TAB { return "review" }
+    if s.linking != "" {
+        if code == terminal.KEY_ENTER { return "apply-links" }
+        if code == ' ' || code == terminal.KEY_TAB || code == terminal.KEY_DOWN || code == terminal.KEY_UP {
+            let opts = s.link_options()
+            if opts.is_empty() { return "" }
+            if code == ' ' { return opts[s.offset%opts.len()].key.clone() }
+            s.offset = if code == terminal.KEY_UP { (s.offset+opts.len()-1)%opts.len() } else { (s.offset+1)%opts.len() }
+        } else if s.input.handle_key(tui.KeyEvent { code,mods }) is .Changed { s.offset = 0; s.notice = "" }
+        return "redraw"
+    }
+    if s.mode == "Calendar" || s.picking_date { return s.calendar_key(code) }
+    if (mods & terminal.MOD_CTRL) != 0 {
+        if code == 'd' && s.draft_key() != "" { return "discard" }
+        if code == 't' && s.date_field() { return "date-picker" }
+    }
+    let enter = code == terminal.KEY_ENTER
+    if s.is_picker() {
+        let opts = s.commands()
+        if enter { return if s.offset < opts.len() { "pick:${opts[s.offset].key}" } else { "" } }
+        if code == terminal.KEY_TAB || code == terminal.KEY_DOWN || code == terminal.KEY_UP {
+            if opts.is_empty() { return "" }
+            let back = code == terminal.KEY_UP || (mods & terminal.MOD_SHIFT) != 0
+            s.offset = (s.offset + (if back { opts.len()-1 } else { 1u64 }))%opts.len()
+            return "redraw"
+        }
+    }
+    if s.fields.is_empty() {
+        if !s.form.is_empty() {
+            if code == 'y' || code == 'Y' { return "save" }
+            if code == 'n' || code == 'N' { return "escape" }
+            return ""
+        }
+        let choices = s.choices()
+        if enter && s.offset < choices.len() { return choices[s.offset].clone() }
+        if enter || code == 'q' || code == '?' { return "escape" }
+        let limit = if choices.is_empty() { std.u32.MAX.to_u64() } else { choices.len()-1 }
+        if code == terminal.KEY_PAGE_DOWN { s.offset = std.num.min(s.offset+6,limit) }
+        if code == terminal.KEY_PAGE_UP { s.offset -= std.num.min(6u64,s.offset) }
+        if code == terminal.KEY_HOME { s.offset = 0 }
+        if code == terminal.KEY_END { s.offset = limit }
+        if code == terminal.KEY_DOWN || code == terminal.KEY_RIGHT || code == 'j' || code == 'l' {
+            s.offset = std.num.min(s.offset+1,limit)
+        }
+        if code == terminal.KEY_UP || code == terminal.KEY_LEFT || code == 'k' || code == 'h' {
+            if s.offset > 0 { s.offset -= 1 }
+        }
+        return "redraw"
+    }
+    if s.relation_field() && (enter || code == ' ' || code == terminal.KEY_RIGHT) { return "links" }
+    let multi = s.multiline == s.field
+    if (mods & terminal.MOD_CTRL) != 0 && (code == 's' || code == 'S') { return "save" }
+    if enter && multi && (mods & terminal.MOD_CTRL) == 0 {
+        if s.input.insert("\n") { return s.sync_text() }
+        return "redraw"
+    }
+    if enter { return "save" }
+    if multi && mods == 0 {
+        if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+            s.move_line(code == terminal.KEY_UP,1)
+            return "redraw"
+        }
+        if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+            s.move_line(code == terminal.KEY_PAGE_UP,std.num.max(1u64,s.edit_rows-1))
+            return "redraw"
+        }
+    }
+    if code == terminal.KEY_TAB || (!multi && (code == terminal.KEY_DOWN || code == terminal.KEY_UP)) {
+        let n = s.fields.len()
+        let prev = code == terminal.KEY_UP || (mods & terminal.MOD_SHIFT) != 0
+        s.field = if prev { (s.field+n-1)%n } else { (s.field+1)%n }
+        s.reset_input()
+        return "redraw"
+    }
+    if s.relation_field() { return "" }
+    let opts = s.options()
+    if !opts.is_empty() {
+        let n = opts.len()
+        let i = choice(s.form[s.field],opts.view_of()) ?? 0
+        let next = if code == terminal.KEY_LEFT || code == 'h' { (i+n-1)%n }
+            else if code == terminal.KEY_RIGHT || code == 'l' || code == ' ' { (i+1)%n } else { i }
+        s.form[s.field] = opts[next].clone()
+        s.correct()
+        if s.mode == "Export" && s.field == 1 {
+            let file = s.form[0].clone()
+            if file.ends_with(".md") || file.ends_with(".json") || file.ends_with(".ndjson") {
+                let ext: u64 = if file.ends_with(".md") { 2 } else if file.ends_with(".ndjson") { 6 } else { 4 }
+                let suffix = if opts[next] == "full-json" { "json" } else { opts[next].clone() }
+                s.form[0] = "${file[0..file.len()-ext]}$suffix"
+            }
+        }
+        s.reset_input()
+        return "redraw"
+    }
+    match s.input.handle_key(tui.KeyEvent { code, mods }) {
+        .Changed => s.sync_text(),
+        .Cancel => "escape",
+        .Submit => "save",
+        .None => "redraw"
+    }
+}
+
+fn State.key(mut s: State, ev: terminal.Event, rx: [u8]) -> str {
+    if ev is .Paste { span } {
+        if s.picking_date || s.review { return "" }
+        let off = span.off.to_u64()
+        let end = off + span.len.to_u64()
+        if s.linking != "" && end <= rx.len() {
+            let _ = s.input.paste(std.bytes.to_str(rx[off..end]) ?? "")
+            s.offset = 0
+            return "redraw"
+        }
+        if s.relation_field() { return "" }
+        if end <= rx.len() && s.field < s.fields.len() && s.options().is_empty() {
+            if s.input.paste(std.bytes.to_str(rx[off..end]) ?? "") { return s.sync_text() }
+        }
+        return ""
+    }
+    let .Key { code, mods, kind, .. } = ev else { return "" }
+    if kind == terminal.KEY_RELEASE { return "" }
+    if tui.matches_chord(tui.chord('c',terminal.MOD_CTRL),ev) { return "quit" }
+    if s.mode != "" { return s.modal_key(code,mods) }
+    if tui.matches_chord(tui.chord('z',terminal.MOD_CTRL),ev) { return "undo" }
+    if code == terminal.KEY_ESCAPE { return "escape" }
+    if code == terminal.KEY_TAB { return if (mods & terminal.MOD_SHIFT) != 0 { "previous" } else { "next" } }
+    if code == terminal.KEY_ENTER && !s.selection.is_empty() { return "bulk" }
+    if code == terminal.KEY_ENTER { return if s.timer.finished { "timer" } else { "right" } }
+    if code == terminal.KEY_DOWN { return "down" }
+    if code == terminal.KEY_UP { return "up" }
+    if code == terminal.KEY_HOME { return if s.right { "detail-start" } else { "first" } }
+    if code == terminal.KEY_END { return if s.right { "detail-end" } else { "last" } }
+    if code == terminal.KEY_PAGE_DOWN { return "page-down" }
+    if code == terminal.KEY_PAGE_UP { return "page-up" }
+    if code >= terminal.KEY_F1 && code <= terminal.KEY_F1+3 && s.tab != 3 {
+        let sort = ["created","due","priority","tags"]
+        return sort[(code-terminal.KEY_F1).to_u64()].clone()
+    }
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return "" }
+    let key = if (mods & terminal.MOD_SHIFT) != 0 && code >= 'a' && code <= 'z' { code-32 } else { code }
+    match key {
+        'x' if s.tab != 3 => "expand-title", 'z' => "fold", 'Z' => "unfold",
+        'A' if s.tab == 3 => "today-entry", 'm' => "maximize",
+        'L' => "appearance", 'c' => "calendar", 'F' => "heatmap",
+        '[' => "section-prev", ']' => "section-next",
+        'J' if s.tab == 3 => "day-next", 'K' if s.tab == 3 => "day-prev",
+        'v' if s.tab != 3 => "visual", ' ' if s.tab != 3 => "select",
+        'd' if !s.selection.is_empty() => "bulk-delete", 's' if !s.selection.is_empty() => "bulk-status",
+        'P' if !s.selection.is_empty() => "bulk-priority", 'D' if !s.selection.is_empty() => "bulk-due",
+        'D' if s.tab != 3 => "deadline", 'R' if s.tab != 3 => "repeat", 'E' if s.tab != 3 => "describe",
+        'B' if s.tab != 3 => "edges", 'T' if s.tab != 3 => "tree",
+        ':' => "palette", '.' => "quick-actions", '+' if s.tab != 3 => "quick",
+        'g' if s.tab != 3 => "groups", 'f' => "filters",
+        'q' => "quit", '?' => "help", 'j' => "down", 'k' => "up", '1' => "left", '2' => "right",
+        'a' => "new", 'd' => "delete", 'e' => "edit", 'p' => "timer", 'P' => "settings",
+        'G' => "stats", 'X' => "export", '<' => "narrower", '>' => "wider", '/' => "search",
+        'h' if s.tab == 3 => "hide", 'H' if s.tab == 3 => "hidden",
+        's' if s.timer.finished => "escape",
+        's' if s.tab != 3 => "status", 't' if s.tab != 3 => "sub", 'l' if s.tab != 3 => "log",
+        'n' if s.tab != 3 => "notes", 'b' if s.tab != 3 => "blocks", 'r' => "reload", _ => ""
+    }
+}
+
+fn State.pointer(s: State, ev: terminal.Event, width: u16) -> str {
+    if ev is .Mouse { kind, col, .. } {
+        if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+            let up = kind == terminal.MOUSE_SCROLL_UP
+            if s.mode != "" { return if up { "scroll-up" } else { "scroll-down" } }
+            let divider = s.list_width(width)
+            let split = divider < width
+            if (!split && s.right) || (split && col >= divider) { return if up { "page-up" } else { "page-down" } }
+            return if up { "prev-row" } else { "next-row" }
+        }
+    }
+    ""
+}

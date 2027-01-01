@@ -1,0 +1,61 @@
+namespace rondo
+
+test "terminal form saves, guards deletion and restores dependents" {
+    provide { SQLite, std.sys.Host } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        db.prepare_undo()?
+        let s = State { cfg: Config {} }
+        s.load(db)?
+        s.handle(db,"","new")?
+        s.form[0] = "Write a spec"
+        s.form[1] = "A\nB"
+        s.handle(db,"","save")?
+        assert s.tasks.len() == 1
+        s.handle(db,"","sub")?
+        s.form[0] = "Discuss"
+        s.handle(db,"","save")?
+        s.handle(db,"","toggle:0")?
+        assert s.tasks[0].subtasks[0].completed
+        s.handle(db,"","notes")?
+        s.handle(db,"","new")?
+        s.form[0] = "Update"
+        s.handle(db,"","save")?
+        assert s.tasks[0].notes.len() == 1
+        let _ = db.write(parse(["add","Review"])?)?
+        let _ = db.write(parse(["edit","1","--blocks","2"])?)?
+        s.handle(db,"","jump:1")?
+        s.handle(db,"","taskdelete")?
+        let first = try s.handle(db,"","save")
+        assert first is .Err(_)
+        s.handle(db,"","save")?
+        assert s.tasks.len() == 1
+        s.handle(db,"","undo")?
+        assert s.tasks.len() == 2
+        assert s.tasks[1].subtasks[0].completed
+        assert s.tasks[1].notes[0].body == "Update"
+        assert s.tasks[0].blocked_by[0] == 1
+    }
+}
+
+test "focus counts completed work and alternates short and long breaks" {
+    provide { SQLite, std.sys.Host } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        let s = State { cfg: Config { focus: Focus { sound: false, auto_start_break: true, long_break_interval: 2 } } }
+        s.begin_timer(db,0)?
+        s.tick(db,1000000000)?
+        assert s.timer.left == 1499
+        s.tick(db,1500000000000)?
+        assert s.timer.kind == 1 && s.timer.cycle == 1
+        s.tick(db,1800000000000)?
+        assert s.timer.finished
+        s.begin_timer(db,1800000000000)?
+        s.tick(db,3300000000000)?
+        assert s.timer.kind == 2 && s.timer.left == 900
+        let p = db.progress(8)?
+        assert p.today == 2 && p.total_min_30days == 50
+    }
+}

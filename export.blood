@@ -1,0 +1,72 @@
+namespace rondo
+
+@derive(std.Json) struct ExportSubtask { id: u64, title: str, completed: bool }
+@derive(std.Json) struct ExportTask {
+    id: u64
+    title: str
+    @std.Json(omit_empty) description: str
+    status: str
+    priority: str
+    @std.Json(omit_empty) due_date: str
+    created_at: str
+    @std.Json(omit_empty) tags: Vec<str>
+    @std.Json(omit_empty) subtasks: Vec<ExportSubtask> = []
+}
+@derive(std.Json) struct ExportEntry { body: str, created_at: str }
+@derive(std.Json) struct ExportDay { date: str, entries: Vec<ExportEntry> = [] }
+@derive(std.Json) struct Export {
+    tasks: Vec<ExportTask> = []
+    @std.Json(omit_empty) journal: Vec<ExportDay> = []
+}
+
+fn exported(tasks: Vec<Task>, days: Vec<Day>, a: Args) -> str {
+    let out = "# Tasks\n\n"
+    let data = Export {}
+    if tasks.is_empty() { out.push("_No tasks._\n") }
+    for t in tasks {
+        let item = ExportTask { id: t.id, title: t.title.clone(), description: t.description.clone(), status: t.status.clone(), priority: t.priority.clone(), due_date: t.due_date.clone(), created_at: t.created_at.clone(), tags: t.tags.clone() }
+        let mark = if t.status == "Done" { "x" } else { " " }
+        out.push("- [$mark] **${t.title}** (${t.priority} | ${t.status}")
+        if t.due_date != "" { out.push(" | due ${t.due_date}") }
+        if !t.tags.is_empty() { out.push(" | tags: ${std.text.join(t.tags,", ")}") }
+        out.push(")\n")
+        if t.description != "" { out.push("  > ${t.description}\n") }
+        for sub in t.subtasks {
+            let done = if sub.completed { "x" } else { " " }
+            out.push("  - [$done] ${sub.title}\n")
+            item.subtasks.push(ExportSubtask { id: sub.id, title: sub.title.clone(), completed: sub.completed })
+        }
+        data.tasks.push(move item)
+    }
+    if a.has("journal") {
+        out.push("\n# Journal\n\n")
+        for d in days {
+            if d.hidden { continue }
+            if !data.journal.is_empty() { out.push("\n") }
+            out.push("## ${d.date}\n\n")
+            if d.entries.is_empty() { out.push("_No entries._\n") }
+            let day = ExportDay { date: d.date.clone() }
+            for e in d.entries {
+                out.push("- **${display(e.created_at,"15:04")}** ${e.body}\n")
+                day.entries.push(ExportEntry { body: e.body.clone(), created_at: e.created_at.clone() })
+            }
+            data.journal.push(move day)
+        }
+        if data.journal.is_empty() { out.push("_No journal entries._\n") }
+    }
+    if a.json() { std.json.encode_pretty(data) } else { out }
+}
+
+fn Db.full_export(db: Db, days: Vec<Day>, lines: bool) -> str needs { SQLite } fails { Error } {
+    let joiner = if lines { "char(10)" } else { "','" }
+    let kind = if lines { ",'$.type','task'" } else { "" }
+    let tasks = db.scalar("select group_concat(json_set(j.value,'$.recur_interval',case when t.recur_freq>0 then max(1,t.recur_interval) else 0 end$kind),$joiner)
+        from json_each(($TASKS)) j join tasks t on t.id=json_extract(j.value,'$.id')")?
+    let journal: Vec<Day> = []
+    for day in days { if !day.hidden { journal.push(day.clone()) } }
+    if !lines { return "{\"version\":1,\"tasks\":[$tasks],\"journal\":${std.json.encode(journal)}}" }
+    let out = move tasks
+    if out != "" { out.push("\n") }
+    for day in journal { out.push("{\"type\":\"journal\",\"day\":${std.json.encode(day)}}\n") }
+    out
+}

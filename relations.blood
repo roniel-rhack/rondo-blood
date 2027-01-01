@@ -1,0 +1,88 @@
+namespace rondo
+
+fn State.relation_field(s: State) -> bool {
+    (s.mode == "New task" || s.mode == "Edit task") && (s.field == 6 || s.field == 7)
+}
+
+fn relation_ids(raw: str) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for part in raw.split(",") {
+        let id = number(part.trim()) ?? continue
+        ids.push(id)
+    }
+    ids
+}
+
+fn State.relation_summary(s: State, raw: str) -> str {
+    let ids = relation_ids(raw)
+    if ids.is_empty() { return s.tr("Choose tasks…") }
+    for t in s.catalog {
+        if ids[0] != t.id { continue }
+        let extra = if ids.len() == 1 { "" } else { "+${ids.len()-1}  " }
+        return "$extra#${t.id}  ${t.title}"
+    }
+    raw.clone()
+}
+
+fn State.start_links(mut s: State) {
+    if s.mode == "Edit blockers" {
+        let t = s.tasks[s.index]
+        s.link_ids = t.blocked_by.clone()
+        s.link_id = t.id
+        s.linking = "Blocked by"
+    } else {
+        s.link_id = number(s.action.word(1)) ?? 0
+        s.link_ids = relation_ids(s.form[s.field])
+        s.linking = s.fields[s.field].clone()
+    }
+    s.offset = 0
+    s.input = tui.TextInputState.single_line()
+    s.notice = ""
+}
+
+fn State.link_options(s: State) -> Vec<Command> {
+    let q = std.text.lower(s.input.text().trim())
+    let out: Vec<Command> = []
+    for t in s.catalog {
+        if t.id == s.link_id { continue }
+        let name = "#${t.id}  ${t.title}"
+        let rank = score(std.text.lower(name),q)
+        if rank == 0 { continue }
+        let mark = if s.link_ids.contains(t.id) { "☑" } else { "☐" }
+        out.push(Command { name:"$mark $name",key:"mark:${t.id}",rank:10000-rank })
+    }
+    if q != "" { out.sort_by_key { item => item.rank } }
+    out
+}
+
+fn State.link_action(mut s: State, db: Db, key: str) needs { SQLite } fails { Error } {
+    if key.starts_with("mark:") {
+        let id = number(key[5..])?
+        if s.link_ids.contains(id) { s.link_ids.retain { n => n != id } }
+        else { s.link_ids.push(id) }
+        s.notice = ""
+        return
+    }
+    let standalone = s.mode == "Edit blockers"
+    if key == "apply-links" {
+        let ids = join_ids(s.link_ids)
+        if standalone {
+            if ids == join_ids(s.tasks[s.index].blocked_by) { s.dismiss(); return }
+            let a = Args { words:["edit","${s.link_id}"] }
+            a.put("blocked-by",ids)
+            let _ = db.write(a,true)?
+            s.load(db)?
+        } else {
+            let other = if s.field == 6 { 7u64 } else { 6u64 }
+            for id in relation_ids(s.form[other]) {
+                if s.link_ids.contains(id) { fail err(s.tr("A task cannot be on both sides")) }
+            }
+            s.form[s.field] = ids
+        }
+    }
+    s.linking = ""
+    s.link_ids.clear()
+    s.offset = 0
+    s.notice = ""
+    if standalone { s.dismiss() } else { s.reset_input() }
+}

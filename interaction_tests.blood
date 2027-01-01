@@ -1,0 +1,178 @@
+namespace rondo
+
+test "field errors, date picker and session drafts" {
+    provide { SQLite, std.sys.Host } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        let s = State { cfg:Config {} }
+        s.load(db)?
+        s.handle(db,"","new")?
+        s.handle(db,"","save")?
+        assert s.problem == "Title is required" && s.field == 0
+        let _ = s.modal_key('A',0)
+        assert s.problem == ""
+        s.handle(db,"","field:3")?
+        let _ = s.input.paste("2027-02-30")
+        let _ = s.sync_text()
+        s.handle(db,"","save")?
+        assert s.problem.contains("February 2027 has 28 days") && s.field == 3
+        assert date_problem("2027/02/30",false).contains("YYYY-MM-DD")
+        assert date_problem("2027-13-01",false).contains("Month")
+        assert date_problem("2028-02-30",true).contains("29 días")
+        s.handle(db,"","date-picker")?
+        s.handle(db,"","day:2028-02-29")?
+        assert s.form[3] == "2028-02-29" && s.problem == ""
+        s.handle(db,"","escape")?
+        assert s.drafts.len() == 1 && db.tasks()?.is_empty()
+        s.handle(db,"","new")?
+        assert s.form[0] == "A" && s.field == 3 && s.form[3] == "2028-02-29"
+        s.handle(db,"","save")?
+        assert s.drafts.is_empty()
+        s.handle(db,"","quick")?
+        let _ = s.input.paste("Revisar café #work due:tmrw recur:weekly")
+        let _ = s.sync_text()
+        let _ = s.modal_key(terminal.KEY_LEFT,0)
+        let caret = s.input.caret()
+        let summary = s.quick_summary()
+        assert summary.contains("Medium") && summary.contains("#work") && summary.contains(shift_date(s.today,1))
+        s.handle(db,"","escape")?
+        s.handle(db,"","quick")?
+        assert s.input.caret() == caret && s.quick_summary() == summary
+        s.handle(db,"","discard")?
+        s.handle(db,"","quick")?
+        assert s.input.is_empty() && s.drafts.is_empty()
+    }
+}
+
+test "dependency choices stage both directions, rollback cycles and undo together" {
+    provide { SQLite, std.sys.Host } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        let _ = db.write(parse(["add","First"])?)?
+        let _ = db.write(parse(["add","Last"])?)?
+        let s = State { cfg:Config {} }
+        s.load(db)?
+        s.handle(db,"","new")?
+        s.form[0] = "Middle"
+        s.handle(db,"","field:6")?
+        let _ = s.modal_key('f',0)
+        let mark = s.modal_key(' ',0)
+        assert mark == "mark:1"
+        s.handle(db,"",mark)?
+        s.handle(db,"","apply-links")?
+        s.handle(db,"","field:7")?
+        s.handle(db,"","mark:2")?
+        s.handle(db,"","apply-links")?
+        assert db.scalar("select count(*) from task_dependencies")? == "0"
+        s.handle(db,"","save")?
+        assert s.tasks[0].blocked_by[0] == 1 && s.tasks[0].blocks[0] == 2
+        s.handle(db,"","jump:1")?
+        s.handle(db,"","edges")?
+        s.handle(db,"","mark:2")?
+        let cycle = try s.handle(db,"","apply-links")
+        assert cycle is .Err(_) && db.scalar("select count(*) from task_dependencies")? == "2"
+        s.handle(db,"","escape")?
+        s.handle(db,"","undo")?
+        assert s.length() == 2 && db.scalar("select count(*) from task_dependencies")? == "0"
+    }
+}
+
+test "review before delete, complete both levels and reset the next checklist" {
+    provide { SQLite, std.sys.Host } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        let _ = db.write(parse(["add","Routine","--recur","weekly"])?)?
+        let _ = db.write(parse(["subtask","add","1","Check"])?)?
+        let _ = db.write(parse(["status","1","active"])?)?
+        let s = State { cfg:Config {} }
+        s.load(db)?
+        s.handle(db,"","status")?
+        assert s.pending == 1 && s.mode == "Complete tasks"
+        s.handle(db,"","escape")?
+        assert db.tasks()?.len() == 1
+        s.handle(db,"","status")?
+        s.handle(db,"","copy-next")?
+        s.handle(db,"","complete:1")?
+        let tasks = db.tasks()?
+        assert tasks.len() == 2 && tasks[1].status == "Done" && tasks[1].subtasks[0].completed
+        assert tasks[0].subtasks[0].title == "Check" && !tasks[0].subtasks[0].completed
+        s.handle(db,"","undo")?
+        assert s.tasks.len() == 1 && !s.tasks[0].subtasks[0].completed
+        s.handle(db,"","select")?
+        s.handle(db,"","bulk-delete")?
+        assert s.review && s.affected[0].contains("Routine") && s.impact.contains("1 Subtask")
+        s.handle(db,"","escape")?
+        assert s.selection.len() == 1 && !s.review
+        s.handle(db,"","bulk-status")?
+        s.handle(db,"","save")?
+        s.handle(db,"","complete:0")?
+        assert !db.tasks()?[1].subtasks[0].completed
+        s.handle(db,"","undo")?
+        assert s.tasks.len() == 1
+    }
+}
+
+test "journal contextual dates and multiline keyboard conventions" {
+    provide { SQLite, std.sys.Host } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        let _ = db.write(parse(["journal","add","Original","--date","2001-04-10"])?)?
+        let s = State { cfg:Config {} }
+        s.load(db)?
+        s.handle(db,"","tab:3")?
+        s.handle(db,"","new")?
+        assert s.form[1] == "2001-04-10"
+        let _ = s.modal_key('a',0)
+        assert s.modal_key(terminal.KEY_ENTER,0) == "redraw"
+        let _ = s.modal_key('b',0)
+        assert s.form[0] == "a\nb"
+        assert s.modal_key(terminal.KEY_ENTER,terminal.MOD_CTRL) == "save"
+        assert s.modal_key('s',terminal.MOD_CTRL) == "save"
+        s.handle(db,"","save")?
+        assert s.days[0].entries.len() == 2
+        s.handle(db,"","today-entry")?
+        assert s.form[1] == s.today
+    }
+}
+
+test "folded groups, filtered empty results and panel zoom" {
+    provide { SQLite, std.sys.Host } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        for i in 0..40u64 {
+            let priority = PRIORITY[i%4]
+            let _ = db.write(parse(["add","Example $i","--priority",priority])?)?
+        }
+        let s = State { cfg:Config {} }
+        s.load(db)?
+        s.handle(db,"","group:1")?
+        s.handle(db,"","groups")?
+        assert s.offset == 1 && s.commands()[1].hint.contains("✓")
+        s.handle(db,"","escape")?
+        let app = tui.TestApp.new<str>(120,28)
+        for w in [120u16,80u16,30u16] {
+            app.resize(w,if w == 30 { 10 } else { 28 })
+            for i in 0..s.tasks.len() {
+                s.index = i
+                let _ = app.draw { v => draw(mut s,mut v) }
+                assert app.contains(s.tasks[i].title) && app.contains(s.tasks[i].priority)
+            }
+        }
+        s.handle(db,"","fold")?
+        assert s.length() == 30 && s.bands[3].folded
+        s.handle(db,"","unfold")?
+        assert s.length() == 40
+        s.handle(db,"","maximize")?
+        assert s.list_width(120) == 120
+        s.handle(db,"","maximize")?
+        s.handle(db,"","filter:4")?
+        app.resize(120,28)
+        let _ = app.draw { v => draw(mut s,mut v) }
+        assert app.contains("No matches") && app.contains("0/40 Active") && !app.contains("Select a task")
+    }
+}

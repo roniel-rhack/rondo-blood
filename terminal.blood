@@ -1,0 +1,56 @@
+namespace rondo
+
+// Keep the service-bearing database and clock operations outside the pure view callbacks.
+fn interactive(db: Db, cfg: Config, root: str, look: Appearance, readonly: bool) needs { SQLite, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { Error } {
+    let s = State { cfg: cfg.clone(), look: look.clone(), readonly }
+    if !readonly { db.prepare_undo()? }
+    s.load(db)?
+    s.timer.cycle = s.progress.today % s.cfg.focus.long_break_interval
+    let config = tui.RunConfig { title: "RonDO", init_cap: 512 }
+    let rt = tui.Runtime.new<str>(80,24,.Dark,terminal.caps_from_env(),config)
+    let host = tui.open_host(config)
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { fail err("RonDO needs a terminal. Try rondo --help for CLI commands.") }
+    let size = host.size()
+    if size.ws_col > 0 && size.ws_row > 0 {
+        rt.resize(size.ws_col,size.ws_row)
+        rt.note_host_size(size)
+    }
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let scratch: [u8;4096] = [0;4096]
+    let events: Vec<terminal.Event> = []
+    let next_tick: u64 = 0
+    while host.is_tty() {
+        if rt.modes.want != 0 && !host.apply(mut rt.modes) { fail err("Cannot apply terminal modes") }
+        let now = host.now()
+        if s.timer.id != 0 && now >= next_tick {
+            s.handle(db,root,"tick") catch { Error { message } => s.notice = message.clone() }
+            next_tick = now + 500000000
+            rt.mark_dirty()
+        }
+        if rt.is_dirty() {
+            let _ = rt.render(now) { mut v => draw(mut s,mut v) }
+            if !rt.flush(mut host) { fail err("Cannot write terminal frame") }
+        }
+        let deadline = if rt.is_dirty() { now+16000000 } else if s.timer.id != 0 { next_tick } else { 0u64 }
+        rt.compact_rx()
+        let ready = rt.poll_host(mut host,wake,rt.keys.wait_deadline(deadline),mut scratch)
+        if ready < 0 { fail err("Terminal input failed") }
+        events.clear()
+        rt.step_bytes([],host.now(),mut events)
+        for ev in events {
+            let action = if ev is .Key { .. } || ev is .Paste { .. } {
+                s.key(ev,rt.rx.view_of())
+            } else {
+                let route = rt.route_event(ev)
+                if route is .Some(i) { rt.msg_at(i) ?? "" } else { s.pointer(ev,rt.cols) }
+            }
+            if action == "quit" { return }
+            if action != "" {
+                s.handle(db,root,action) catch { Error { message } => s.notice = message.clone() }
+                rt.mark_dirty()
+            }
+        }
+    }
+}

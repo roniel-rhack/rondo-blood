@@ -1,0 +1,42 @@
+namespace rondo
+
+test "relations, rollback and recurring completion" {
+    provide { SQLite } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        let _ = db.write(parse(["add","First","--recur","monthly","--due","2026-01-31","--tags","one,two","--meta","lang=en"])?)?
+        let _ = db.write(parse(["add","Second","--blocks","1"])?)?
+        let cycle = db.write(parse(["edit","1","--title","Wrong","--blocks","2"])?) ?? "rejected"
+        assert cycle == "rejected"
+        let _ = db.write(parse(["subtask","add","1","Do it"])?)?
+        let _ = db.write(parse(["timelog","add","1","1h30m"])?)?
+        let _ = db.write(parse(["note","add","1","It's ready"])?)?
+        let _ = db.write(parse(["done","1"])?)?
+        let tasks = db.tasks()?
+        assert tasks.len() == 3
+        assert tasks[0].title == "First" && tasks[0].due_date == "2026-02-28"
+        assert tasks[0].tags.len() == 2
+        assert tasks[2].blocked_by_detail[0].title == "Second"
+        assert tasks[2].time_logs[0].duration == "1h 30m"
+        assert tasks[2].subtasks[0].title == "Do it"
+        assert tasks[2].notes[0].body == "It's ready"
+        assert (db.write(parse(["delete","2"])?) ?? "guarded") == "guarded"
+        let _ = db.write(parse(["delete","2","--cascade"])?)?
+        assert db.tasks()?[1].blocked_by.is_empty()
+    }
+}
+
+test "journal groups dates" {
+    provide { SQLite } {
+        let db = connect(":memory:")?
+        defer db.close()
+        db.setup()?
+        let _ = db.write(parse(["journal","Hello","world"])?)?
+        let _ = db.write(parse(["journal","add","Another"])?)?
+        let _ = db.write(parse(["journal","hide","today"])?)?
+        let days = db.journal()?
+        assert days.len() == 1 && days[0].hidden
+        assert days[0].entries[0].body == "Hello world"
+    }
+}

@@ -1,0 +1,60 @@
+namespace rondo
+
+fn link_labels(text: str) -> str {
+    let result = ""
+    let start = 0u64
+    while start < text.len() {
+        let open = std.text.find_from(text,"[",start) ?? break
+        let middle = std.text.find_from(text,"](",open+1) ?? break
+        let end = std.text.find_from(text,")",middle+2) ?? break
+        result.push(text[start..open])
+        result.push("${text[open+1..middle]} ‹${text[middle+2..end]}›")
+        start = end+1
+    }
+    result.push(text[start..])
+    result
+}
+
+fn Document.markdown(mut d: Document, value: str, action: str = "") {
+    let code = false
+    for raw in value.split("\n") {
+        if raw.starts_with("```") || raw.starts_with("~~~") { code = !code; continue }
+        if code { d.add("  $raw","code",action); continue }
+        let line = link_labels(raw)
+        let level = 0u64
+        while level < line.len() && level < 6 && line.byte(level) == 35 { level += 1 }
+        if level > 0 && level < line.len() && line.byte(level) == 32 {
+            d.add(line[level+1..].clone(),if level == 1 { "heading" } else { "title" },action)
+        } else if line == "---" || line == "***" || line == "___" { d.add(std.text.repeat("─",d.width),"quiet",action) }
+        else if line.starts_with("> ") { d.add("▎ ${line[2..]}","quiet",action) }
+        else if line.starts_with("- [ ] ") || line.starts_with("* [ ] ") { d.add("  ☐ ${line[6..]}","markdown",action) }
+        else if line.starts_with("- [x] ") || line.starts_with("- [X] ") || line.starts_with("* [x] ") { d.add("  ☑ ${line[6..]}","done",action) }
+        else if line.starts_with("- ") || line.starts_with("* ") { d.add("  • ${line[2..]}","markdown",action) }
+        else { d.add(line,"markdown",action) }
+    }
+}
+
+fn inline_text(mut v: tui.View<str>, line: str) {
+    let th = v.theme()
+    let start = 0u64
+    let pos = 0u64
+    v.row(width:.Fill,height:.fixed(1)) { v =>
+        while pos < line.len() {
+            let c = line.byte(pos)
+            let strike = c == 126 && pos+1 < line.len() && line.byte(pos+1) == 126
+            if !strike && c != 42 && c != 96 && c != 95 { pos += 1; continue }
+            let code = c == 96
+            let strong = !code && !strike && pos+1 < line.len() && line.byte(pos+1) == c
+            let token = if strike { "~~" } else if c == 95 { if strong { "__" } else { "_" } } else if code { "\u{60}" } else if strong { "**" } else { "*" }
+            let content = pos+token.len()
+            let end = std.text.find_from(line,token,content) ?? line.len()
+            if end == line.len() || end == content { pos = content; continue }
+            if pos > start { v.text(line[start..pos],foreground:th.text.foreground) }
+            if code { v.text(line[content..end],foreground:accent(th),background:th.raised) }
+            else { v.text(line[content..end],foreground:th.title.foreground,bold:strong,italic:!strong && !strike,strike:strike) }
+            pos = end+token.len()
+            start = pos
+        }
+        if start < line.len() { v.text(line[start..],foreground:th.text.foreground) }
+    }
+}

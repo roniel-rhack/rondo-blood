@@ -1,0 +1,89 @@
+namespace rondo
+
+struct Band { label: str, first: u64, count: u64 = 0, folded: bool }
+
+fn State.filtered(s: State) -> bool {
+    s.tag != "" || s.query != "" || (s.tab != 3 && s.filter_id > 1 && s.filter_id < 9)
+}
+
+fn State.scope_label(s: State, width: u16) -> str {
+    let total = if s.tab == 3 { s.journal_count } else if s.tab == 1 { s.totals.pending+s.totals.active }
+        else if s.tab == 2 { s.totals.done } else { s.totals.total }
+    let count = if s.tab == 3 { s.days.len() } else { s.results }
+    let scope = ["All","Active","Done","Journal"]
+    let label = s.tr(scope[s.tab])
+    let text = "$count/$total $label"
+    let clear = s.tr("Esc to clear")
+    if width < 48 { return "$count/$total  ·  $clear" }
+    if s.filter_id > 1 && s.filter_id < 9 && s.tab != 3 { text.push("  ·  ${s.tr(FILTERS[s.filter_id])}") }
+    if s.tag != "" { text.push("  #${s.tag}") }
+    if s.query != "" { text.push("  /${s.query}") }
+    if std.text.str_width(text)+std.text.str_width(clear)+6 > width.to_u64() { return "$count/$total $label  ·  $clear" }
+    "$text  ·  $clear"
+}
+
+fn State.fold(mut s: State, key: str) {
+    if s.tab == 3 || s.group == 0 { return }
+    let id = if s.index < s.tasks.len() { s.tasks[s.index].id } else { 0u64 }
+    if key == "unfold" || (key == "fold" && s.tasks.is_empty()) { s.folded.clear() }
+    else {
+        for i in 0..s.bands.len() {
+            let b = s.bands[i]
+            if key == "fold:$i" || (key == "fold" && !b.folded && s.index >= b.first && s.index < b.first+b.count) {
+                let label = b.label.clone()
+                if b.folded { s.folded.retain { name => name != label } }
+                else { s.folded.push(label.clone()) }
+                s.index = b.first
+                break
+            }
+        }
+    }
+    s.child = 0
+    s.refresh()
+    for i in 0..s.tasks.len() { if s.tasks[i].id == id { s.index = i; break } }
+}
+
+// A partially visible group repeats its heading above the first visible task.
+fn grouped(s: State, mut v: tui.View<str>, rows: u64, stride: u64) {
+    let th = v.theme()
+    let content = if stride == 1 { 1u64 } else { 2u64 }
+    let total = s.tasks.len()*stride+s.bands.len()
+    let cursor = s.index*stride
+    for b in s.bands { if b.first <= s.index { cursor += 1 } }
+    let top = start_at(cursor,rows,total)
+    let end = 0u64
+    for i in 0..s.bands.len() {
+        let b = s.bands[i]
+        let head = b.first*stride+i
+        let size = if b.folded { 0u64 } else { b.count*stride }
+        if head <= top && top <= head+size { top = head+(top-head+stride-1)/stride*stride; break }
+    }
+    v.scroll("grouped",width:.Fill,height:.fixed(rows.to_u16()),offset_y:top.to_u32(),scrollbar:total > rows) { v =>
+        skip_rows(mut v,top)
+        end = top
+        for i in 0..s.bands.len() {
+            let b = s.bands[i]
+            let head = b.first*stride+i
+            let size = if b.folded { 0u64 } else { b.count*stride }
+            if head+size < top { continue }
+            if end >= top+rows { break }
+            let mark = if b.folded { "▸" } else { "▾" }
+            v.row(width:.Fill,height:.fixed(1),background:th.raised) { v =>
+                v.text("$mark ${s.tr(b.label)}",width:.Fill,bold:true,foreground:accent(th))
+                v.text(" ${b.count} ",foreground:th.quiet.foreground)
+            }
+            v.on_click("fold:$i")
+            end += 1
+            if b.folded { continue }
+            let offset = if top > head { (top-head)/stride } else { 0u64 }
+            for j in b.first+offset..b.first+b.count {
+                if end+content > top+rows { break }
+                task_row(s,mut v,j,stride)
+                if stride > content { v.spacer(.Fill,.fixed(1)) }
+                end += stride
+            }
+        }
+        let extent = std.num.max(total,top+rows)
+        if extent > end { skip_rows(mut v,extent-end) }
+    }
+}

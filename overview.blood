@@ -1,0 +1,161 @@
+namespace rondo
+
+fn month_shift(date: str, n: i64) -> str {
+    let d = std.time.parse_date(date) catch { std.Malformed {} => return date.clone() }
+    let changed = std.time.add_months(d,n)
+    if changed.year < 1 || changed.year > 9999 { return date.clone() }
+    std.time.format_date(changed)
+}
+
+fn State.calendar_key(mut s: State, code: u32) -> str {
+    let date = s.calendar
+    if code == terminal.KEY_ENTER { return "day:$date" }
+    if code == 'q' { return "escape" }
+    let next = if code == 't' { s.today.clone() }
+        else if code == terminal.KEY_PAGE_UP || code == 'K' { month_shift(date,-1) }
+        else if code == terminal.KEY_PAGE_DOWN || code == 'J' { month_shift(date,1) }
+        else if code == terminal.KEY_LEFT || code == 'h' { shift_date(date,-1) }
+        else if code == terminal.KEY_RIGHT || code == 'l' { shift_date(date,1) }
+        else if code == terminal.KEY_DOWN || code == 'j' { shift_date(date,7) }
+        else if code == terminal.KEY_UP || code == 'k' { shift_date(date,-7) }
+        else { date.clone() }
+    if next.len() == 10 && next >= "0001-01-01" { s.calendar = next }
+    "redraw"
+}
+
+fn State.open_day(mut s: State, date: str) {
+    s.dismiss()
+    s.tab = 3
+    s.index = 0
+    s.child = 0
+    s.notes = false
+    s.tag = ""
+    s.query = ""
+    s.right = true
+    s.refresh()
+    for i in 0..s.days.len() { if s.days[i].date == date { s.index = i; return } }
+    s.right = false
+    if s.readonly { s.notice = "${s.tr("No entry for")} $date"; return }
+    s.open("New entry",["Entry","Date"],["",date.clone()],["journal","add"],0)
+}
+
+fn calendar_view(s: State, mut v: tui.View<str>) {
+    let th = v.theme()
+    let w = std.num.min(48u16,v.width()-2)
+    let h = std.num.min(17u16,v.height())
+    let size = (w-4)/7
+    let date = s.calendar
+    let first = "${date[0..7]}-01"
+    let dt = std.time.parse_date(first) catch { std.Malformed {} => return }
+    let monday = shift_date(first,-((std.time.days_from_civil(dt)+7000003)%7))
+    let start = if h >= 14 { monday.clone() } else {
+        let selected = std.time.parse_date(date) ?? dt
+        shift_date(date,-((std.time.days_from_civil(selected)+7000003)%7))
+    }
+    let days: Map<str,u64> = Map.new()
+    for day in s.journal { if day.hidden && !s.hidden { continue }; let _ = days.insert(day.date.clone(),day.entries.len()) }
+    let due: Map<str,u64> = Map.new()
+    for task in s.catalog {
+        if task.due_date != "" && task.status != "Done" {
+            let n = due.get(task.due_date) ?? 0
+            let _ = due.insert(task.due_date.clone(),n+1)
+        }
+    }
+    let month = s.tr(display(first,"January"))
+    let title = "$month ${first[0..4]}"
+    tui.kit.modal(mut v,"calendar",title,width:.fixed(w),height:.fixed(h),border_color:accent(th),backdrop_alpha:160) { v =>
+        v.row(width:.Fill,height:.fixed(1)) { v =>
+            for label in ["Mo","Tu","We","Th","Fr","Sa","Su"] {
+                v.text(s.tr(label),width:.fixed(size),foreground:th.quiet.foreground,bold:true)
+            }
+        }
+        let weeks = if h >= 14 { 6u64 } else { 1u64 }
+        for week in 0..weeks {
+            v.row(width:.Fill,height:.fixed(1)) { v =>
+                for col in 0..7u64 {
+                    let day = shift_date(start,(week*7+col).to_i64())
+                    let on = day == date
+                    let flag = if days.contains(day) { "•" } else if due.contains(day) { "!" } else { " " }
+                    let fg = if on { th.base } else if day[0..7] != first[0..7] { th.faint.foreground }
+                        else if day == s.today || days.contains(day) { accent(th) } else if due.contains(day) { th.warn.foreground } else { th.text.foreground }
+                    v.text("${day[8..10]}$flag",width:.fixed(size),bold:on || day == s.today,foreground:fg,background:if on { accent(th) } else { th.overlay })
+                    v.on_click("day:$day")
+                }
+            }
+        }
+        v.spacer(.Fill,.Fill)
+        v.text(if w < 37 { "• ${days.get(date) ?? 0}   ! ${due.get(date) ?? 0}   $date" } else { "• ${days.get(date) ?? 0} ${s.tr(if (days.get(date) ?? 0) == 1 { "entry" } else { "entries" })}    ! ${due.get(date) ?? 0} ${s.tr("due")}" },foreground:accent(th))
+        if h >= 16 { v.text(s.tr("PgUp/PgDn  Month    t  Today"),foreground:th.quiet.foreground) }
+        v.text(if w < 33 { "← ↑ ↓ →    Enter    Esc" } else if s.picking_date { s.tr("Enter  Select date    Esc  Back") } else { s.tr("Enter  Open    Esc  Back") },foreground:th.text.foreground)
+    }
+}
+
+struct TagCount { label: str, n: u64 }
+
+fn State.dashboard(s: State, mut d: Document) {
+    let p = s.progress
+    let n = s.totals
+    let c = n.by_priority
+    if s.mode == "Statistics" {
+        d.add("${s.tr("TASKS")}     ${n.done}/${n.total} ${s.tr("completed")}","heading")
+        d.add("","completion")
+        d.add("${s.tr("Pending")}  ${n.pending}     ${s.tr("In progress")}  ${n.active}     ${s.tr("Overdue")}  ${s.filter_counts[4]}")
+        d.add("")
+        d.add(s.tr("OPEN BY PRIORITY"),"heading")
+        let values = [c.low,c.medium,c.high,c.urgent]
+        for i in 0..4u64 {
+            let idx = 3-i
+            let amount = values[idx]
+            let width = std.num.min(32u64,d.width-16)
+            let bar = std.text.repeat("━",amount*width/std.num.max(1u64,n.total-n.done))
+            let name = s.tr(PRIORITY[idx])
+            let gap = std.text.repeat(" ",10-std.num.min(10u64,std.text.str_width(name)))
+            d.add("$name$gap$amount   $bar",PRIORITY[idx])
+        }
+        d.add("")
+    }
+    d.add("${s.tr("FOCUS")}     ${p.today}/${p.goal} ${s.tr("today")}     ${p.streak_days} ${s.tr("day streak")}","heading")
+    d.add("","bar")
+    d.add("${s.tr("Last 30 days")}   ${p.total_min_30days} min")
+    d.add("")
+    if s.mode == "Heatmap" {
+        d.add(s.tr("LAST 35 DAYS"),"heading")
+        let cells = ["·","░","▒","▓","█"]
+        for week in 0..5u64 {
+            let date = shift_date(s.focus_date,week.to_i64()*7-34)
+            let row = "${display(date,"Jan 02",s.look.language == "es")}   "
+            let total = 0u64
+            for i in 0..7u64 {
+                let count = s.history.get(shift_date(date,i.to_i64())) ?? 0
+                total += count
+                let cell = cells[std.num.min(4u64,count)]
+                row.push("$cell$cell ")
+            }
+            d.add("$row  $total","heading")
+        }
+        d.add("· 0    ░ 1    ▒ 2    ▓ 3    █ 4+","quiet")
+    } else {
+        let row = ""
+        for i in 0..7u64 {
+            let date = shift_date(s.focus_date,i.to_i64()-6)
+            let count = s.history.get(date) ?? 0
+            row.push("${s.tr(display(date,"Mon"))} $count  ")
+        }
+        d.add(row,"quiet")
+        d.add("")
+        d.add(s.tr("TOP TAGS"),"heading")
+        let tags: Map<str,u64> = Map.new()
+        for t in s.catalog { for tag in t.tags {
+            let count = tags.get(tag) ?? 0
+            let _ = tags.insert(tag.clone(),count+1)
+        } }
+        let sorted: Vec<TagCount> = []
+        for k in tags.keys_view() { sorted.push(TagCount { label:k.clone(),n:tags.get(k) ?? 0 }) }
+        sorted.sort_by_key { item => n.total*100000-item.n }
+        for i in 0..std.num.min(6u64,sorted.len()) {
+            let item = sorted[i]
+            d.add("#${item.label}   ${item.n}   ${std.text.repeat("━",item.n*20/sorted[0].n)}","quiet","tag:${item.label}")
+        }
+        if sorted.is_empty() { d.add(s.tr("No tags yet"),"quiet") }
+    }
+}

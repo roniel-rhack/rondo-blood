@@ -1,0 +1,82 @@
+namespace rondo
+
+@derive(std.Json) struct Subtask { id: u64, title: str, completed: bool, position: u64 }
+@derive(std.Json) struct Note { id: u64, body: str, created_at: str }
+@derive(std.Json) struct Entry { id: u64, note_id: u64, body: str, created_at: str }
+@derive(std.Json) struct Day { id: u64, date: str, hidden: bool, entries: Vec<Entry> }
+@derive(std.Json) struct Log { id: u64, duration: str, @std.Json(omit_empty) note: str, logged_at: str }
+@derive(std.Json) struct Ref { id: u64, title: str, status: str }
+@derive(std.Json) struct Task {
+    id: u64
+    title: str
+    @std.Json(omit_empty) description: str
+    status: str
+    priority: str
+    @std.Json(omit_empty) due_date: str
+    created_at: str
+    updated_at: str
+    tags: Vec<str>
+    @std.Json(omit_empty) metadata: Map<str, str>
+    @std.Json(omit_empty) recurrence: str
+    subtasks: Vec<Subtask>
+    time_logs: Vec<Log>
+    notes: Vec<Note>
+    note_count: u64
+    blocked_by: Vec<u64>
+    blocked_by_detail: Vec<Ref>
+    blocks: Vec<u64>
+    blocks_detail: Vec<Ref>
+}
+
+const STATUS: [str; 3] = ["Pending", "In Progress", "Done"]
+const PRIORITY: [str; 4] = ["Low", "Medium", "High", "Urgent"]
+const REPEAT: [str; 5] = ["none", "daily", "weekly", "monthly", "yearly"]
+
+fn choice(value: str, options: [str]) -> u64 fails { Error } {
+    let key = std.text.lower(value)
+    for i in 0..options.len() {
+        if key == std.text.lower(options[i]) { return i }
+    }
+    fail err("Invalid value '$value'")
+}
+
+const TASKS: str = """
+with refs as (
+ select id, title, case status when 1 then 'In Progress' when 2 then 'Done' else 'Pending' end as status from tasks
+), logs as (
+ select *, duration/60000000000 as m from time_logs order by logged_at desc, id desc
+)
+select json_group_array(json_object(
+ 'id',t.id, 'title',t.title, 'description',description, 'created_at',created_at, 'updated_at',updated_at,
+ 'status',case status when 1 then 'In Progress' when 2 then 'Done' else 'Pending' end,
+ 'priority',case priority when 1 then 'Medium' when 2 then 'High' when 3 then 'Urgent' else 'Low' end,
+ 'due_date',coalesce(due_date,''), 'metadata',json(case when json_valid(metadata) and metadata!='null' then metadata else '{}' end),
+ 'recurrence',case recur_freq when 1 then 'daily' when 2 then 'weekly' when 3 then 'monthly' when 4 then 'yearly' else '' end,
+ 'tags',(select json_group_array(name) from tags where task_id=t.id),
+ 'subtasks',(select json_group_array(json_object('id',id,'title',title,'completed',json(iif(completed,'true','false')),'position',position))
+ from (select * from subtasks where task_id=t.id order by position,id)),
+ 'time_logs',(select json_group_array(json_object('id',id,'note',note,'logged_at',logged_at,'duration',
+ case when m<60 then m||'m' when m%60=0 then (m/60)||'h' else (m/60)||'h '||(m%60)||'m' end)) from logs where task_id=t.id),
+ 'notes',(select json_group_array(json_object('id',id,'body',body,'created_at',created_at)) from task_notes where task_id=t.id),
+ 'note_count',(select count(*) from task_notes where task_id=t.id),
+ 'blocks',(select json_group_array(task_id) from task_dependencies where blocked_by=t.id),
+ 'blocked_by',(select json_group_array(blocked_by) from task_dependencies where task_id=t.id),
+ 'blocks_detail',(select json_group_array(json_object('id',id,'title',title,'status',status)) from refs join task_dependencies on refs.id=task_id where blocked_by=t.id),
+ 'blocked_by_detail',(select json_group_array(json_object('id',id,'title',title,'status',status)) from refs join task_dependencies on refs.id=blocked_by where task_id=t.id)
+)) from (select * from tasks order by created_at desc, id desc) t
+"""
+
+fn Db.tasks(db: Db) -> Vec<Task> needs { SQLite } fails { Error } {
+    let data = db.scalar(TASKS)?
+    std.json.decode<Vec<Task>>(data) catch { std.json.Bad { .. } => fail err("Cannot read task data") }
+}
+
+fn Db.journal(db: Db) -> Vec<Day> needs { SQLite } fails { Error } {
+    let data = db.scalar("""
+    select json_group_array(json_object('id',n.id,'date',date,'hidden',json(iif(hidden,'true','false')),
+    'entries',(select json_group_array(json_object('id',id,'note_id',note_id,'body',body,'created_at',created_at))
+       from (select * from journal_entries where note_id=n.id order by created_at,id))))
+    from (select * from journal_notes order by date desc) n
+    """)?
+    std.json.decode<Vec<Day>>(data) catch { std.json.Bad { .. } => fail err("Cannot read journal data") }
+}

@@ -1,0 +1,59 @@
+namespace rondo
+
+const HELP: str = """
+RonDO   •   Tasks, journal and focus
+Run rondo without arguments to open the terminal interface.
+
+  add TITLE [--desc TEXT] [--priority low|medium|high|urgent] [--due YYYY-MM-DD]
+            [--tags a,b] [--meta key=value] [--blocks 2,3] [--recur daily|weekly|monthly|yearly] [--interval N]
+  edit ID [--title TITLE] [add options] [--clear-due] [--clear-blocks]
+  show ID | done ID... | status ID [pending|active|done] | delete ID [--force] [--cascade]
+  list [--status all|pending|active|done] [--sort created|priority|due] [--search TEXT] [--fuzzy]
+       [--tag TAG] [--meta key=value] [--priority LEVEL] [--limit N] [--overdue]
+       [--due-before DATE] [--due-after DATE]
+  subtask add|list|done|edit|delete TASK_ID [SUBTASK_ID] [TITLE]
+  note add|list|edit|delete TASK_ID [NOTE_ID] [TEXT]
+  timelog add TASK_ID 1h30m [--note TEXT] | timelog list TASK_ID | timelog summary [--days N]
+  recur set TASK_ID FREQUENCY [--interval N] | recur clear TASK_ID | recur preview [TASK_ID]
+  journal TEXT | journal add TEXT [--date DATE] | journal list [--hidden] [--date DATE]
+  journal show [DATE] | journal edit ID TEXT | journal delete ID | journal hide DATE
+  focus start [--task-id ID] [--duration 25m] | focus status | focus stats [--days N]
+  [--read-only] [--theme auto|dark|light|high-contrast] [--lang en|es]
+  stats | export [--format md|json|full-json|ndjson] [--journal] [--output PATH]
+  config list|get|set|reset [KEY] [VALUE] | batch
+  completion bash|zsh|fish|powershell | skill install|uninstall [--project]
+
+Global options   --json   --format table|json|plain   --quiet / -q   --no-color
+Deletion and reset prompt for confirmation unless --force / -y is present.
+"""
+
+fn completion(shell: str) -> str fails { Error } {
+    let names = "add edit list show done status delete subtask note timelog recur journal focus stats export config batch completion skill help"
+    match shell {
+        "bash" => "complete -W '$names' rondo",
+        "fish" => "complete -c rondo -f -a '$names'",
+        "zsh" => "#compdef rondo\n_arguments '1:command:($names)'",
+        "powershell" => "Register-ArgumentCompleter -Native -CommandName rondo -ScriptBlock { param($$wordToComplete) '$names'.Split(' ') | Where-Object { $$_.StartsWith($$wordToComplete) } }",
+        _ => fail err("Expected bash, zsh, fish or powershell")
+    }
+}
+
+fn install_skill(a: Args) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let base = if a.has("project") { "." } else { std.sys.Env.var("HOME") ?? fail err("No home directory") }
+    let dir = "$base/.claude/skills/rondo"
+    let path = "$dir/SKILL.md"
+    match a.word(1) {
+        "install" => {
+            std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail err("Cannot create $dir") }
+            std.sys.write_text(path,SKILL) catch { std.sys.IoError { .. } => fail err("Cannot write $path") }
+            "Skill installed at $path"
+        }
+        "uninstall" => {
+            if std.sys.Fs.exists(path) ?? false {
+                std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail err("Cannot remove $path") }
+            }
+            "Skill removed"
+        }
+        _ => fail err("Use skill install or uninstall")
+    }
+}

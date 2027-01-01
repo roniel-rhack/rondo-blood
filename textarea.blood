@@ -1,0 +1,87 @@
+namespace rondo
+
+// Offsets refer to the original UTF-8 buffer. Soft breaks only exist in the view.
+@derive(Copy) struct TextRow { start: u64, end: u64 }
+struct WrappedText {
+    rows: Vec<TextRow> = []
+    row: u64 = 0
+    col: u64 = 0
+}
+
+fn wrap_text(value: str, width: u64, caret: u64) -> WrappedText {
+    let result = WrappedText {}
+    let base = 0u64
+    for line in value.split("\n") {
+        let start = 0u64
+        while start < line.len() {
+            let end = start
+            let space = start
+            let cols = 0u64
+            while end < line.len() {
+                let next = std.text.next_grapheme(line,end)
+                cols += ui.tokens.cluster_width_with(line,end,next,.Unicode)
+                if cols > width && end != start { break }
+                if line.byte(end) == 32 { space = next }
+                end = next
+            }
+            if end < line.len() && space > start { end = space }
+            result.rows.push(TextRow { start: base+start, end: base+end })
+            start = end
+        }
+        if line.is_empty() { result.rows.push(TextRow { start: base, end: base }) }
+        base += line.len()+1
+    }
+    for i in 0..result.rows.len() {
+        if result.rows[i].start > caret { break }
+        result.row = i
+    }
+    if !result.rows.is_empty() {
+        result.col = std.text.str_width_range(value,result.rows[result.row].start,caret)
+    }
+    result
+}
+
+fn State.move_line(mut s: State, up: bool, steps: u64) {
+    let value = s.form[s.field]
+    let layout = wrap_text(value,s.edit_width,s.input.caret())
+    if (up && layout.row == 0) || (!up && layout.row+1 >= layout.rows.len()) { return }
+    let i = if up { layout.row-std.num.min(layout.row,steps) } else { std.num.min(layout.row+steps,layout.rows.len()-1) }
+    let row = layout.rows[i]
+    let target = row.start
+    let col = 0u64
+    while target < row.end {
+        let next = std.text.next_grapheme(value,target)
+        col += ui.tokens.cluster_width_with(value,target,next,.Unicode)
+        if col > layout.col || (i+1 < layout.rows.len() && next == layout.rows[i+1].start) { break }
+        target = next
+    }
+    let key = tui.KeyEvent { code: if up { terminal.KEY_LEFT } else { terminal.KEY_RIGHT }, mods: 0 }
+    while s.input.caret() != target {
+        let before = s.input.caret()
+        let _ = s.input.handle_key(key)
+        if s.input.caret() == before || (up && s.input.caret() < target) || (!up && s.input.caret() > target) { break }
+    }
+}
+
+fn textarea(mut s: State, mut v: tui.View<str>, width: u64, height: u64) {
+    let th = v.theme()
+    s.edit_width = width-1
+    let value = s.form[s.field]
+    let layout = wrap_text(value,s.edit_width,s.input.caret())
+    let h = height-1
+    s.edit_rows = h
+    let top = start_at(layout.row,h,layout.rows.len())
+    let visible: Vec<str> = []
+    for i in top..std.num.min(top+h,layout.rows.len()) {
+        let row = layout.rows[i]
+        visible.push(value[row.start..row.end].clone())
+    }
+    v.row(width:.Fill,height:.fixed(1)) { v =>
+        v.text(s.tr(s.fields[s.field]),foreground:accent(th),bold:true)
+        v.spacer(.Fill,.fixed(1))
+        v.text("${layout.row+1}/${layout.rows.len()}",foreground:th.quiet.foreground)
+    }
+    v.input_box("textarea",std.text.join(visible,"\n"),width:.Fill,height:.fixed(h.to_u16()),
+        cursor_col:layout.col.to_u32(),cursor_row:(layout.row-top).to_u32(),
+        multiline:true,foreground:th.text.foreground,background:th.selected)
+}

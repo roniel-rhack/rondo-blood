@@ -1,0 +1,317 @@
+namespace rondo
+
+fn writes(key: str) -> bool {
+    if key.starts_with("bulk") || key.starts_with("toggle:") || key.starts_with("noteedit:") || key.starts_with("notedel:") { return true }
+    match key {
+        "today-entry" | "select" | "visual" | "quick" | "newtask" | "taskedit" | "taskdelete" | "status" | "cycle" | "new" | "sub" | "edit" | "delete" | "note" | "log" | "edges" | "deadline" | "describe" | "repeat" | "settings" | "timer" | "undo" | "hide" => true,
+        _ => false
+    }
+}
+
+fn State.navigate(mut s: State, advance: bool) {
+    let count = if s.right { s.children() } else { s.length() }
+    if count == 0 { return }
+    let pos = if s.right { s.child } else { s.index }
+    let next = if advance { (pos+1)%count } else { (pos+count-1)%count }
+    if s.right { s.child = next } else { s.index = next; s.child = 0 }
+}
+
+fn State.handle(mut s: State, db: Db, root: str, key: str) needs { SQLite, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if key == "review" && s.bulk_form() { s.review_selection(); return }
+    if s.review && key == "escape" && s.mode != "Delete selected tasks" { s.review = false; return }
+    if s.mode == "Complete tasks" && !s.readonly && (key.starts_with("complete:") || key == "copy-next") {
+        s.finish_tasks(db,key)?
+        return
+    }
+    if s.linking != "" {
+        if key == "apply-links" || key == "escape" || key.starts_with("mark:") { s.link_action(db,key)? }
+        else if key == "scroll-up" || key == "scroll-down" { let _ = s.modal_key(if key == "scroll-up" { terminal.KEY_UP } else { terminal.KEY_DOWN },0) }
+        return
+    }
+    if key == "links" && s.relation_field() { s.start_links(); return }
+    if s.picking_date && (key == "escape" || key.starts_with("day:")) {
+        if key != "escape" { s.form[s.field] = key[4..].clone(); s.correct(); s.reset_input() }
+        s.picking_date = false
+        return
+    }
+    if key == "discard" && s.draft_key() != "" { s.close_editor(false); s.notice = s.tr("Draft discarded"); return }
+    if key == "date-picker" && s.date_field() {
+        s.calendar = day_value(s.form[s.field].trim(),s.today) ?? s.today.clone()
+        s.picking_date = true
+        return
+    }
+    if s.mode == "Calendar" && key.starts_with("day:") { s.open_day(key[4..].clone()); return }
+    if key == "tick" { s.tick(db,std.sys.Clock.now())?; return }
+    if key == "choose" { let _ = s.modal_key(terminal.KEY_RIGHT,0); return }
+    if key == "redraw" { return }
+    if key == "filter" { s.refresh(); return }
+    if key.starts_with("pick:") && s.is_picker() {
+        s.dismiss()
+        s.handle(db,root,key[5..].clone())?
+        return
+    }
+    if key == "scroll-up" || key == "scroll-down" {
+        let _ = s.modal_key(if key == "scroll-up" { terminal.KEY_UP } else { terminal.KEY_DOWN },0)
+        return
+    }
+    if s.mode != "" && key != "save" && key != "escape" && !key.starts_with("field:") && !key.starts_with("tag:") && !key.starts_with("jump:") { return }
+    s.notice = ""
+    if s.readonly && (writes(key) || (key == "save" && s.mode != "Search" && s.mode != "Export")) {
+        s.notice = s.tr("Read-only mode")
+        return
+    }
+    if key == "page-down" { s.detail_auto = false; s.detail_offset += 4; return }
+    if key == "page-up" { s.detail_auto = false; s.detail_offset = if s.detail_offset > 4 { s.detail_offset-4 } else { 0u64 }; return }
+    if key == "detail-start" || key == "detail-end" {
+        s.detail_offset = if key == "detail-start" { 0u64 } else { std.u32.MAX.to_u64() }
+        s.detail_auto = false
+        return
+    }
+    s.detail_cache.width = 0
+    s.detail_offset = 0
+    s.detail_auto = true
+    if key.starts_with("theme:") || key.starts_with("lang:") {
+        let look = s.look.clone()
+        if key.starts_with("lang:") { look.language = key[5..].clone() }
+        else { look.theme = key[6..].clone() }
+        if !s.readonly { look.save(root)? }
+        s.look = move look
+        return
+    }
+    if key == "fold" || key == "unfold" || key.starts_with("fold:") { s.fold(key); return }
+    if key.starts_with("filter:") || key.starts_with("group:") {
+        s.folded.clear()
+        let value = std.num.parse_u64(key[6..]) ?? 0
+        if key.starts_with("filter:") {
+            s.filter_id = std.num.parse_u64(key[7..]) ?? 0
+            s.tab = match s.filter_id { 0 | 8 => 0, 9 => 2, _ => 1 }
+            s.tag = ""
+            s.query = ""
+        } else {
+            s.group = value
+            if s.tab == 3 { s.tab = 0; s.filter_id = 0 }
+        }
+        s.index = 0
+        s.child = 0
+        s.right = false
+        s.section = 0
+        s.notes = false
+        s.refresh()
+        return
+    }
+    if key == "next" || key == "previous" || key.starts_with("tab:") {
+        if key.starts_with("tab:") { s.tab = (std.num.parse_u64(key[4..]) ?? 0)%4 }
+        else { s.tab = (s.tab + (if key == "next" { 1u64 } else { 3u64 }))%4 }
+        s.folded.clear()
+        s.right = false
+        s.section = 0
+        s.notes = false
+        s.index = 0
+        s.child = 0
+        s.query = ""
+        s.filter_id = if s.tab == 2 { 9u64 } else if s.tab == 1 { 1u64 } else { 0u64 }
+        s.tag = ""
+        s.refresh()
+        return
+    }
+    if key.starts_with("row:") {
+        let index = std.num.parse_u64(key[4..]) ?? 0
+        if index < s.length() {
+            s.index = index; s.child = 0; s.right = false; s.notes = false; s.section = 0
+            if s.visual { s.select_row(false) }
+        }
+        return
+    }
+    if key.starts_with("field:") {
+        let index = std.num.parse_u64(key[6..]) ?? 0
+        if index < s.fields.len() { s.field = index; s.reset_input(); if s.relation_field() { s.start_links() } }
+        return
+    }
+    if key == "prev-row" || key == "next-row" {
+        s.right = false
+        s.section = 0
+        s.notes = false
+        if (key == "next-row" && s.index+1 < s.length()) || (key == "prev-row" && s.index > 0) {
+            s.navigate(key == "next-row")
+            if s.visual { s.select_row(false) }
+        }
+        return
+    }
+    if key == "escape" {
+        if s.mode == "Search" { s.query = s.original_query.clone(); s.dismiss(); s.refresh(); return }
+        if s.mode != "" { s.close_editor(true); return }
+        if !s.selection.is_empty() || s.visual { s.selection.clear(); s.visual = false; return }
+        if s.timer.finished { s.timer.finished = false; return }
+        if s.right && s.notes { s.notes = false; s.section = 1; s.child = 0; return }
+        if s.right { s.right = false; s.section = 0; return }
+        s.tag = ""
+        s.query = ""
+        s.filter_id = if s.tab == 2 { 9u64 } else if s.tab == 1 { 1u64 } else { 0u64 }
+        s.refresh()
+        return
+    }
+    if key == "save" {
+        if !s.validate() { return }
+        if s.mode == "Set status" && s.form[0] == "Done" {
+            let ids = s.selection.clone()
+            if s.confirm_completion(ids) { return }
+        }
+        s.submit(db,root)?
+        return
+    }
+    if key.starts_with("tag:") {
+        if s.tab == 3 { s.tab = 0; s.filter_id = 0; s.query = ""; s.right = false }
+        s.folded.clear()
+        s.tag = key[4..].clone()
+        s.index = 0
+        s.dismiss()
+        s.refresh()
+        return
+    }
+    if key.starts_with("jump:") {
+        let id = number(key[5..])?
+        s.dismiss()
+        s.tab = 0
+        s.folded.clear()
+        s.filter_id = 0
+        s.tag = ""
+        s.query = ""
+        s.right = false
+        s.notes = false
+        s.section = 0
+        s.load(db)?
+        for i in 0..s.tasks.len() { if s.tasks[i].id == id { s.index = i; s.child = 0; break } }
+        return
+    }
+    if s.mode != "" { return }
+    if key.starts_with("bulk") {
+        s.manage(db,key)?
+        return
+    }
+    if key.starts_with("child:") || key.starts_with("toggle:") {
+        let parts = key.split(":")
+        let i = std.num.parse_u64(parts[1]) ?? s.children()
+        if i >= s.children() { return }
+        s.child = i
+        s.right = true
+        s.section = if s.notes { 3u64 } else { 1u64 }
+        if key.starts_with("child:") { return }
+        s.handle(db,root,"status")?
+        return
+    }
+    if key.starts_with("noteedit:") || key.starts_with("notedel:") {
+        let parts = key.split(":")
+        let i = std.num.parse_u64(parts[1]) ?? std.u64.MAX
+        if s.index >= s.tasks.len() || i >= s.tasks[s.index].notes.len() { return }
+        let id = s.tasks[s.index].id
+        let n = s.tasks[s.index].notes[i].clone()
+        if parts[0] == "noteedit" { s.open("Edit note",["Note"],[n.body.clone()],["note","edit","$id","${n.id}"],0) }
+        else { s.open("Delete note",[],[n.body.clone()],["note","delete","$id","${n.id}"]) }
+        return
+    }
+    match key {
+        "select" | "visual" | "edges" | "deadline" | "describe" | "repeat" => { s.manage(db,key)?; return },
+        "tree" => {
+            if s.tab == 3 || s.index >= s.tasks.len() { fail err("Select a task first") }
+            s.open("Dependency tree",[],[],[])
+            return
+        },
+        "first" | "last" => {
+            s.index = if key == "first" || s.length() == 0 { 0u64 } else { s.length()-1 }
+            s.child = 0
+            return
+        },
+        "down" | "up" => { s.section = if s.notes { 3u64 } else if s.right { 1u64 } else { 0u64 }; s.navigate(key == "down"); if s.visual { s.select_row(false) }; return },
+        "left" | "right" => { s.right = key == "right"; s.section = if s.right { 1u64 } else { 0u64 }; s.notes = false; s.child = 0; return },
+        "notes" => { s.right = true; s.notes = !s.notes; s.section = if s.notes { 3u64 } else { 1u64 }; s.child = 0; return },
+        "new" if s.right && s.notes => { s.edit_item("note")?; return },
+        "edit" | "delete" if s.notes && s.right => {
+            let action = if key == "edit" { "noteedit" } else { "notedel" }
+            s.handle(db,root,"$action:${s.child}")?
+            return
+        }
+        "expand-title" => {
+            if s.tab != 3 && s.index < s.tasks.len() { s.open("Full title",[],[],[]) }
+            return
+        },
+        "maximize" => { s.maximized = !s.maximized; return },
+        "wider" | "narrower" => {
+            let ratio = s.cfg.panel_ratio + (if key == "wider" { 0.05 } else { -0.05 })
+            s.cfg.panel_ratio = std.num.clamp(ratio,0.2,0.8)
+            if !s.readonly { s.cfg.save(root)? }
+            return
+        }
+        "appearance" => { s.menu("Appearance"); return },
+        "palette" => { s.menu("Commands"); return },
+        "quick-actions" => { s.menu("Quick actions"); return },
+        "filters" => { s.menu("Filters"); return },
+        "groups" => { s.menu("Group by"); return },
+        "quick" => { s.open("Quick add",["Task"],[""],[]); return },
+        "help" => { s.open("Keyboard shortcuts",[],[],[]); return },
+        "calendar" => {
+            s.calendar = if s.tab == 3 && s.index < s.days.len() { s.days[s.index].date.clone() } else { s.today.clone() }
+            s.open("Calendar",[],[],[])
+            return
+        },
+        "section-next" | "section-prev" if s.tab != 3 && s.index < s.tasks.len() => {
+            s.right = true
+            let t = s.tasks[s.index]
+            for _ in 0..5 {
+                s.section = (s.section+(if key == "section-next" { 1u64 } else { 4u64 }))%5
+                if s.section == 2 && t.blocks.is_empty() && t.blocked_by.is_empty() { continue }
+                if s.section == 4 && t.time_logs.is_empty() { continue }
+                break
+            }
+            s.notes = s.section == 3
+            s.child = 0
+            return
+        },
+        "day-next" | "day-prev" => { s.right = false; s.navigate(key == "day-next"); return },
+        "stats" | "heatmap" => { s.history = db.history(35)?; s.focus_date = db.scalar("select date('now')")?; s.open(if key == "stats" { "Statistics" } else { "Heatmap" },[],[],[]); return },
+        "tags" => { s.open("Filter by tag",[],[],[]); return },
+        "blocks" => { if s.tab != 3 && s.index < s.tasks.len() { s.open("Dependencies",[],[],[]) }; return },
+        "search" => { s.folded.clear(); s.refresh(); s.open("Search",["Find"],[s.query.clone()],[]); return },
+        "export" => { s.open("Export",["File path","Format","Include journal"],["$root/exports/export-${s.today}.md","md","false"],[]); return },
+        "settings" => {
+            let fields: Vec<str> = []
+            for k in KEYS { fields.push(s.cfg.value(k)?) }
+            s.open("Settings",["Panel ratio","Date format","Time format","Date and time","Work  ·  minutes","Short break  ·  minutes","Long break  ·  minutes","Long break interval","Daily goal","Auto-start break","Sound"],fields,[])
+            return
+        }
+        "timer" => {
+            if s.timer.id > 0 { s.open("Cancel session",[],[s.tr("End the current session without counting it?")],[]) }
+            else { s.begin_timer(db,std.sys.Clock.now())? }
+            return
+        }
+        "undo" => { db.undo()?; s.notice = "Last change undone" },
+        "created" | "due" | "priority" | "title" => { s.sort = key.clone(); s.index = 0; s.refresh(); return },
+        "hidden" => s.hidden = !s.hidden,
+        "hide" => {
+            if s.tab != 3 || s.index >= s.days.len() { return }
+            let day = s.days[s.index]
+            let label = if day.hidden { "Show day" } else { "Hide day" }
+            s.open(label,[],["${day.date}   ·   ${day.entries.len()} ${s.tr(if day.entries.len() == 1 { "entry" } else { "entries" })}"],["journal","hide",day.date.clone()])
+            return
+        }
+        "status" | "cycle" => {
+            if s.tab == 3 || s.index >= s.tasks.len() { return }
+            let t = s.tasks[s.index]
+            if key == "status" && s.right {
+                if s.notes { return }
+                if s.child >= t.subtasks.len() { return }
+                s.notice = db.write(Args { words: ["subtask","done","${t.id}","${t.subtasks[s.child].id}"] },true)?
+                if s.look.language == "es" { s.notice = "Subtarea actualizada" }
+            } else {
+                let id = t.id
+                if t.status == "In Progress" && s.confirm_completion([id]) { return }
+                s.notice = db.write(Args { words: ["status","$id"] },true)?
+                if s.look.language == "es" { s.notice = "Estado actualizado" }
+            }
+        }
+        "newtask" => { s.task_form(false); return },
+        "taskedit" | "taskdelete" => { s.right = false; s.edit_item(if key == "taskedit" { "edit" } else { "delete" })?; return },
+        "today-entry" | "new" | "sub" | "edit" | "delete" | "note" | "log" => { s.edit_item(key)?; return },
+        _ => ()
+    }
+    s.load(db)?
+}

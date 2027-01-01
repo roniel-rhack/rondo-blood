@@ -1,0 +1,178 @@
+namespace rondo
+
+@derive(std.Json,Copy) struct Focus {
+    work_duration_min: u64 = 25
+    short_break_duration_min: u64 = 5
+    long_break_duration_min: u64 = 15
+    long_break_interval: u64 = 4
+    daily_goal: u64 = 8
+    auto_start_break: bool = false
+    sound: bool = true
+}
+@derive(std.Json) struct Config {
+    panel_ratio: f64 = 0.4
+    date_format: str = "Jan 02, 2006"
+    time_format: str = "3:04 PM"
+    datetime_format: str = "Jan 02, 2006 3:04 PM"
+    focus: Focus = Focus {}
+}
+
+const KEYS: [str;11] = [
+    "panel_ratio","date_format","time_format","datetime_format","focus.work_duration_min",
+    "focus.short_break_duration_min","focus.long_break_duration_min","focus.long_break_interval",
+    "focus.daily_goal","focus.auto_start_break","focus.sound"
+]
+
+fn load_config(db: Db, root: str) -> Config needs { SQLite, std.sys.Fs } fails { Error } {
+    let path = "$root/config.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return Config {} }
+    let input = std.sys.Fs.read_text(path) ?? ""
+    let defaults = quote(std.json.encode(Config {}))
+    let merged = db.scalar("select json_patch($defaults,${quote(input)})")?
+    let c = std.json.decode<Config>(merged) catch { std.json.Bad { .. } => fail err("Invalid config.json") }
+    if !(c.panel_ratio >= 0.2 && c.panel_ratio <= 0.8) { c.panel_ratio = 0.4 }
+    if c.focus.long_break_interval == 0 || c.focus.long_break_interval > 10 { c.focus.long_break_interval = 4 }
+    if c.focus.work_duration_min == 0 || c.focus.work_duration_min > 120 { c.focus.work_duration_min = 25 }
+    if c.focus.short_break_duration_min == 0 || c.focus.short_break_duration_min > 60 { c.focus.short_break_duration_min = 5 }
+    if c.focus.long_break_duration_min == 0 || c.focus.long_break_duration_min > 120 { c.focus.long_break_duration_min = 15 }
+    c
+}
+
+fn Config.save(c: Config, root: str) needs { std.sys.Fs } fails { Error } {
+    let text = std.json.encode_pretty(c)
+    std.sys.Fs.write_atomic("$root/config.json",std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => fail err("Cannot save config.json")
+    }
+}
+
+fn Config.value(c: Config, key: str) -> str fails { Error } {
+    match key {
+        "panel_ratio" => "0.${(c.panel_ratio*100.0+0.5).to_u64()}",
+        "date_format" => c.date_format.clone(),
+        "time_format" => c.time_format.clone(),
+        "datetime_format" => c.datetime_format.clone(),
+        "focus.work_duration_min" => "${c.focus.work_duration_min}",
+        "focus.short_break_duration_min" => "${c.focus.short_break_duration_min}",
+        "focus.long_break_duration_min" => "${c.focus.long_break_duration_min}",
+        "focus.long_break_interval" => "${c.focus.long_break_interval}",
+        "focus.daily_goal" => "${c.focus.daily_goal}",
+        "focus.auto_start_break" => "${c.focus.auto_start_break}",
+        "focus.sound" => "${c.focus.sound}",
+        _ => fail err("Unknown config key $key")
+    }
+}
+
+fn limit_value(s: str, high: u64) -> u64 fails { Error } {
+    let n = number(s)?
+    if n > high { fail err("Expected 1 to $high") }
+    n
+}
+
+fn toggle_value(s: str) -> bool fails { Error } {
+    match std.text.lower(s) {
+        "true" | "yes" | "on" | "1" => true,
+        "false" | "no" | "off" | "0" => false,
+        _ => fail err("Use true or false")
+    }
+}
+
+fn layout(input: str, kind: str) -> str fails { Error } {
+    let key = std.text.lower(input)
+    if kind == "time_format" {
+        if key == "12h" { return "3:04 PM" }
+        if key == "24h" { return "15:04" }
+    } else {
+        let d = match key {
+            "pretty" => "Jan 02, 2006", "iso" => "2006-01-02", "eu" | "european" => "02.01.2006", "us" => "01/02/2006", _ => ""
+        }
+        if d != "" {
+            if kind == "date_format" { return d }
+            if key == "pretty" || key == "us" { return "$d 3:04 PM" }
+            return "$d 15:04"
+        }
+    }
+    if display("2026-03-17T08:23:07Z",input) == input { fail err("Expected a preset or Go time layout") }
+    input.clone()
+}
+
+fn Config.set(mut c: Config, key: str, v: str) fails { Error } {
+    match key {
+        "panel_ratio" => {
+            let ratio = std.num.parse_f64(v) ?? 0.0
+            if !(ratio >= 0.2 && ratio <= 0.8) { fail err("Expected 0.2 to 0.8") }
+            c.panel_ratio = ratio
+        }
+        "date_format" => c.date_format = layout(v,key)?,
+        "time_format" => c.time_format = layout(v,key)?,
+        "datetime_format" => c.datetime_format = layout(v,key)?,
+        "focus.work_duration_min" => c.focus.work_duration_min = limit_value(v,120)?,
+        "focus.short_break_duration_min" => c.focus.short_break_duration_min = limit_value(v,60)?,
+        "focus.long_break_duration_min" => c.focus.long_break_duration_min = limit_value(v,120)?,
+        "focus.long_break_interval" => c.focus.long_break_interval = limit_value(v,10)?,
+        "focus.daily_goal" => c.focus.daily_goal = limit_value(v,100)?,
+        "focus.auto_start_break" => c.focus.auto_start_break = toggle_value(v)?,
+        "focus.sound" => c.focus.sound = toggle_value(v)?,
+        _ => fail err("Unknown config key $key")
+    }
+}
+
+fn pad(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn display(value: str, fmt: str, spanish: bool = false) -> str {
+    let stamp = if value.len() == 10 { "${value}T00:00:00Z" } else { value.clone() }
+    let ts = std.time.parse_rfc3339(stamp) catch { std.Malformed {} => return value.clone() }
+    let dt = std.time.utc(ts)
+    let d = dt.date
+    let t = dt.time
+    let h = t.hour.to_u64()
+    let am = if h < 12 { "AM" } else { "PM" }
+    let tokens = ["Monday","January","2006","Mon","Jan","01","02","03","04","05","06","15","PM","pm","1","2","3","4","5"]
+    let parts = [std.time.weekday_long(std.time.weekday(d)),std.time.month_long(d.month),"${d.year}",std.time.weekday_short(std.time.weekday(d)),std.time.month_short(d.month),
+        pad(d.month.to_u64()),pad(d.day.to_u64()),pad((h+11)%12+1),pad(t.minute.to_u64()),pad(t.second.to_u64()),pad(d.year.to_u64()%100),pad(h),am.clone(),std.text.lower(am),
+        "${d.month.to_u64()}","${d.day.to_u64()}","${(h+11)%12+1}","${t.minute.to_u64()}","${t.second.to_u64()}"]
+    let out = ""
+    let at: u64 = 0
+    while at < fmt.len() {
+        let prev = at
+        for i in 0..tokens.len() {
+            if std.text.matches_at(fmt,at,tokens[i]) {
+                if spanish && (i == 0 || i == 1 || i == 3 || i == 4) {
+                    out.push(if i == 4 && parts[i] == "May" { "May" } else { translate(parts[i],true) })
+                } else { out.push(parts[i]) }
+                at += tokens[i].len()
+                break
+            }
+        }
+        if prev == at {
+            at += 1
+            while at < fmt.len() && !fmt.is_char_boundary(at) { at += 1 }
+            out.push(fmt[prev..at])
+        }
+    }
+    out
+}
+
+fn short_date(value: str, today: str, fmt: str, spanish: bool = false) -> str {
+    if value.len() != 10 || today.len() != 10 || value[0..4] != today[0..4] { return display(value,fmt,spanish) }
+    let at = std.text.find(fmt,"2006") ?? fmt.len()
+    if at == fmt.len() { return display(value,fmt,spanish) }
+    let left = at
+    let right = at+4
+    while right < fmt.len() && fmt.byte(right) < 128 && " ,.-/".contains(fmt[right..right+1]) { right += 1 }
+    if right == at+4 {
+        while left > 0 && fmt.byte(left-1) < 128 && " ,.-/".contains(fmt[left-1..left]) { left -= 1 }
+    }
+    let pattern = "${fmt[0..left]}${fmt[right..]}"
+    display(value,if pattern == "" { fmt.clone() } else { pattern },spanish)
+}
+
+fn day_label(value: str, today: str, fmt: str, spanish: bool = false) -> str {
+    let label = short_date(value,today,fmt,spanish)
+    if value == today { return "${translate("Today",spanish)}, $label" }
+    let now = std.time.parse_date(today) catch { std.Malformed {} => return label }
+    if value == std.time.format_date(std.time.add_days(now,-1)) { return "${translate("Yesterday",spanish)}, $label" }
+    if value > std.time.format_date(std.time.add_days(now,-6)) && value < today {
+        return "${display(value,"Mon",spanish)}, $label"
+    }
+    label
+}

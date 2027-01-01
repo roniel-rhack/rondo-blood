@@ -1,0 +1,170 @@
+namespace rondo
+
+struct Line {
+    text: str
+    kind: str = ""
+    action: str = ""
+    selected: bool = false
+}
+
+struct Document {
+    width: u64
+    lines: Vec<Line> = []
+    cursor: u64 = 0
+}
+
+// Use cell widths so that keyboard selection tracks the same row even with wide characters.
+fn Document.add(mut d: Document, value: str, kind: str = "", action: str = "", selected: bool = false) {
+    if selected { d.cursor = d.lines.len() }
+    let layout = wrap_text(value,d.width,0)
+    for row in layout.rows {
+        d.lines.push(Line { text: value[row.start..row.end].clone(),kind: kind.clone(),action: action.clone(),selected })
+    }
+}
+
+fn document(s: State, width: u64) -> Document {
+    let d = Document { width }
+    let c = s.cfg
+    let es = s.look.language == "es"
+    if s.index >= s.length() {
+        if !s.bands.is_empty() { d.add(s.tr("Groups folded · Z to expand"),"quiet"); return d }
+        if s.filtered() { d.add(s.tr("Try another search or clear the filter."),"quiet"); return d }
+        d.add(s.tr(if s.tab == 3 { "Your journal entries will appear here." } else { "Select a task to see its details." }),"quiet")
+        return d
+    }
+    if s.tab == 3 {
+        let day = s.days[s.index]
+        d.add(display(day.date,"Mon, ${c.date_format}",es),"title")
+        for i in 0..day.entries.len() {
+            let e = day.entries[i]
+            d.add("")
+            d.add("${display(e.created_at,c.time_format,es)}   #${e.id}","heading","child:$i",s.right && s.child == i)
+            d.markdown(e.body,"child:$i")
+        }
+        return d
+    }
+    let t = s.tasks[s.index]
+    d.add("${t.title}   #${t.id}","title")
+    if s.notes {
+        d.add("")
+        if t.notes.is_empty() { d.add(s.tr(if s.readonly { "No notes" } else { "Press a to add a note." }),"quiet") }
+        for i in 0..t.notes.len() {
+            let x = t.notes[i]
+            d.add("${display(x.created_at,c.datetime_format,es)}   #${x.id}","heading","child:$i",s.child == i)
+            d.markdown(x.body,"child:$i")
+            d.add("")
+        }
+        return d
+    }
+    d.add("${s.tr(t.status)}   ·   ${s.tr("Priority")}  ${s.tr(t.priority)}","priority","cycle")
+    if t.due_date != "" {
+        let badge = due_badge(t,s.today)
+        let kind = if badge == "OVERDUE" { "danger" } else if badge != "" { "warn" } else { "" }
+        d.add("${s.tr("Due")}       ${display(t.due_date,c.date_format,es)}  ${s.tr(badge)}",kind)
+    }
+    if t.recurrence != "" { d.add("${s.tr("Repeat")}    ${s.tr(t.recurrence)}  × ${s.intervals.get("${t.id}") ?? 1}","quiet","repeat") }
+    d.add("${s.tr("Created")}   ${display(t.created_at,c.datetime_format,es)}","quiet")
+    d.add("${s.tr("Updated")}   ${display(t.updated_at,c.datetime_format,es)}","quiet")
+    if !t.tags.is_empty() { d.add("#${std.text.join(t.tags,"   #")}","heading","tags") }
+    if t.description != "" { d.add(""); d.markdown(t.description) }
+    if !t.subtasks.is_empty() {
+        d.add("")
+        d.add("${s.tr("Subtasks")}   ${done_count(t)}/${t.subtasks.len()}","bar","right")
+        for i in 0..t.subtasks.len() {
+            let x = t.subtasks[i]
+            let mark = if x.completed { "☑" } else { "☐" }
+            d.add("$mark  ${x.title}",if x.completed { "done" } else { "" },"toggle:$i",s.right && s.section == 1 && s.child == i)
+        }
+    } else if s.right && !s.readonly { d.add("\n${s.tr("Press t to add a subtask.")}","quiet","sub") }
+    if !t.blocks.is_empty() || !t.blocked_by.is_empty() {
+        d.add("")
+        d.add(s.tr("Dependencies"),"heading","blocks",s.right && s.section == 2)
+        for x in t.blocked_by_detail {
+            d.add("${s.tr("Blocked by")}  #${x.id}  ${x.title} · ${s.tr(x.status)}",if x.status == "Done" { "done" } else { "danger" },"jump:${x.id}")
+        }
+        for x in t.blocks_detail { d.add("${s.tr("Blocks")}  #${x.id}  ${x.title} · ${s.tr(x.status)}","","jump:${x.id}") }
+    }
+    if !t.notes.is_empty() {
+        d.add("")
+        d.add("${s.tr("Notes")}   ${t.notes.len()}","heading","notes")
+        for x in t.notes { d.markdown(x.body,"notes") }
+    }
+    if !t.time_logs.is_empty() {
+        d.add("")
+        d.add("${s.tr("Time logged")}   ${s.logged.get("${t.id}") ?? "0m"}   ·   ${t.time_logs.len()} ${s.tr(if t.time_logs.len() == 1 { "entry" } else { "entries" })}","heading","log",s.right && s.section == 4)
+        for x in t.time_logs { d.add("${display(x.logged_at,c.date_format,es)}   ${x.duration}   ${x.note}") }
+    }
+    if !t.metadata.is_empty() {
+        d.add("")
+        d.add(s.tr("Metadata"),"heading")
+        for k in t.metadata.keys_view() { let value = t.metadata.get(k) ?? ""; d.add("$k   $value") }
+    }
+    d
+}
+
+// Represent off-screen content without laying out each item in the terminal.
+fn skip_rows(mut v: tui.View<str>, count: u64) {
+    let remaining = count
+    while remaining > 0 {
+        let n = std.num.min(remaining,32000u64)
+        v.spacer(.Fill,.fixed(n.to_u16()))
+        remaining -= n
+    }
+}
+
+fn detail_pane(mut s: State, mut v: tui.View<str>, rows: u64, width: u16) {
+    let th = v.theme()
+    let color = if s.right { accent(th) } else { th.border }
+    let sections = ["Details","Details · Subtasks","Dependencies","Notes","Time logs"]
+    let title = if s.tab == 3 { "Entries" } else if s.notes { "Notes" } else if s.right && width >= 44 { sections[s.section].clone() } else { "Details" }
+    if s.detail_cache.width != width.to_u64()-5 {
+        s.detail_cache = document(s,width.to_u64()-5)
+    }
+    let size = s.detail_cache.lines.len()
+    let cursor = s.detail_cache.cursor
+    if s.detail_auto { s.detail_offset = 0 }
+    if s.detail_auto && cursor >= rows {
+        let end = cursor
+        while end < size && s.detail_cache.lines[end].selected { end += 1 }
+        let context = rows-std.num.min(end-cursor,rows)
+        s.detail_offset = cursor-std.num.min(context,rows/2)
+    }
+    s.detail_offset = std.num.min(s.detail_offset,std.num.max(size,rows)-rows)
+    v.col_keyed("detail",width:.Fill,height:.Fill,border:.Rounded,border_color:color,padding:.x(1),clip:true) { v =>
+        v.row(width:.Fill,height:.fixed(1)) { v =>
+            v.text("2  ${s.tr(title)}",foreground:accent(th),bold:true)
+            v.on_click("right")
+            v.spacer(.Fill,.fixed(1))
+            if size > rows { v.text("PgUp / PgDn",foreground:th.quiet.foreground) }
+        }
+        v.divider()
+        v.scroll("body",width:.Fill,height:.Fill,offset_y:s.detail_offset.to_u32(),scrollbar:size > rows) { v =>
+            let stop = std.num.min(s.detail_offset+rows,size)
+            skip_rows(mut v,s.detail_offset)
+            for i in s.detail_offset..stop {
+                let line = s.detail_cache.lines[i]
+                let fg = match line.kind {
+                    "heading" => accent(th), "title" => th.title.foreground, "quiet" => th.quiet.foreground,
+                    "priority" => priority_color(th,s.tasks[s.index].priority),
+                    "warn" => th.warn.foreground, "danger" => th.danger.foreground, "done" => th.ok.foreground, _ => th.text.foreground
+                }
+                if line.kind == "code" { v.text(line.text,width:.Fill,height:.fixed(1),foreground:accent(th),background:th.raised) }
+                else if s.query != "" && line.kind != "bar" && fuzzy(std.text.lower(line.text),std.text.lower(s.query.trim())) { highlight(mut v,line.text,s.query,fg) }
+                else if line.kind == "markdown" { inline_text(mut v,line.text) }
+                else if line.kind == "bar" {
+                    let t = s.tasks[s.index]
+                    v.row(width:.Fill,height:.fixed(1),gap:2) { v =>
+                        v.text(line.text,foreground:accent(th),bold:true)
+                        v.progress(permille:(done_count(t)*1000/t.subtasks.len()).to_u16(),foreground:accent(th),track_color:th.border)
+                    }
+                } else {
+                    v.text(line.text,width:.Fill,height:.fixed(1),foreground:fg,
+                        bold:line.kind == "title" || line.kind == "heading" || line.selected,
+                        background:if line.selected { th.selected } else { th.base },strike:line.kind == "done")
+                }
+                if line.action != "" { v.on_click(line.action.clone()) }
+            }
+            skip_rows(mut v,size-stop)
+        }
+    }
+}

@@ -1,0 +1,205 @@
+namespace rondo
+
+fn State.open(mut s: State, title: str, fields: Vec<str>, values: Vec<str>, words: Vec<str>, multiline: u64 = 99) {
+    s.field = 0
+    s.offset = 0
+    s.multiline = multiline
+    s.original_query = s.query.clone()
+    s.notice = ""
+    s.mode = title.clone()
+    s.fields = fields.clone()
+    s.form = values.clone()
+    s.original = values.clone()
+    s.problem = ""
+    s.action = Args { words: words.clone() }
+    s.reset_input()
+    s.resume_draft()
+}
+
+fn State.reset_input(mut s: State) {
+    s.input = if s.field == s.multiline { tui.TextInputState.multiline() } else { tui.TextInputState.single_line() }
+    if s.field < s.form.len() { s.input.set_text(s.form[s.field].clone()) }
+}
+
+fn State.dismiss(mut s: State) {
+    s.review = false
+    s.affected.clear()
+    s.completing.clear()
+    s.mode = ""
+    s.linking = ""
+    s.link_ids.clear()
+    s.input.clear()
+    s.field = 0
+    s.offset = 0
+    s.fields.clear()
+    s.form.clear()
+    s.original.clear()
+    s.problem = ""
+    s.picking_date = false
+    s.notice = ""
+}
+
+fn task_fields() -> Vec<str> {
+    ["Title","Description","Priority","Due date  ·  YYYY-MM-DD","Tags  ·  comma separated","Repeat","Blocked by","Blocks","Metadata  ·  JSON"]
+}
+fn join_ids(ids: Vec<u64>) -> str {
+    let parts: Vec<str> = []
+    for id in ids { parts.push("$id") }
+    std.text.join(parts,", ")
+}
+
+fn State.task_form(mut s: State, editing: bool) {
+    if !editing {
+        s.open("New task",task_fields(),["","","Medium","","","none","","","{}"],["add"],1)
+        return
+    }
+    let t = s.tasks[s.index]
+    let freq = if t.recurrence == "" { "none" } else { t.recurrence.clone() }
+    let data: Vec<str> = [t.title.clone(),t.description.clone(),t.priority.clone(),t.due_date.clone(),std.text.join(t.tags,", "),freq,join_ids(t.blocked_by),join_ids(t.blocks),std.json.encode(t.metadata)]
+    let id = t.id
+    s.open("Edit task",task_fields(),data,["edit","$id"],1)
+}
+
+fn State.submit(mut s: State, db: Db, root: str) needs { SQLite, std.sys.Fs } fails { Error } {
+    let a = s.action.clone()
+    let f = s.form
+    let notice = ""
+    let entry_date = ""
+    match s.mode {
+        "Search" => { s.query = f[0].clone(); s.index = 0; s.dismiss(); s.refresh(); return },
+        "Set status" | "Set priority" | "Set due date" | "Add tag" | "Remove tag" | "Delete selected tasks" => {
+            let n = s.selection.len()
+            db.apply_many(s.selection,a.word(0),f[0])?
+            notice = "Updated $n tasks  ·  Ctrl+Z undo"
+        },
+        "Due date" | "Recurrence" | "Edit description" => {
+            if s.mode == "Due date" {
+                if f[0].trim() == "" { a.put("clear-due","true") } else { a.put("due",f[0].trim()) }
+            } else if s.mode == "Recurrence" { a.put("recur",f[0]); a.put("interval",if f[0] == "none" { "1" } else { f[1].trim().clone() }) }
+            else { a.put("desc",f[0]) }
+            notice = db.write(a,true)?
+        },
+        "Quick add" => {
+            let task = quick_task(f[0],s.today)?
+            notice = db.write(task,true)?
+            s.folded.clear(); s.tab = 0; s.filter_id = 0; s.index = 0; s.tag = ""; s.query = ""; s.right = false; s.notes = false
+        },
+        "Settings" => {
+            let cfg = s.cfg.clone()
+            for i in 0..KEYS.len() { cfg.set(KEYS[i],f[i].trim())? }
+            cfg.save(root)?
+            s.cfg = move cfg
+            s.timer.cycle %= s.cfg.focus.long_break_interval
+            notice = "Settings saved"
+        }
+        "Export" => {
+            if f[0].trim() == "" { fail err("Choose a file name") }
+            if (std.sys.Fs.exists(f[0]) ?? true) && !a.has("overwrite") {
+                s.action.put("overwrite","true")
+                fail err("File exists. Save again to replace it.")
+            }
+            if f[0].starts_with("$root/exports/") {
+                std.sys.Fs.make_dir_all("$root/exports") catch { std.sys.IoError { .. } => fail err("Cannot create exports directory") }
+            }
+            a.put("output",f[0])
+            a.put("format",f[1])
+            if toggle_value(f[2])? { a.put("journal","true") }
+            notice = save_export(db,a)?
+        }
+        "Hide day" | "Show day" => notice = db.write(a,true)?,
+        "Cancel session" => {
+            s.timer.id = 0
+            s.timer.finished = false
+            notice = "Session cancelled"
+        }
+        "New task" | "Edit task" => {
+            if a.word(0) == "add" { a.words.push(f[0].trim().clone()) }
+            else { a.put("title",f[0].trim()) }
+            a.put("desc",f[1])
+            a.put("priority",f[2])
+            if f[3].trim() == "" { a.put("clear-due","true") } else { a.put("due",f[3].trim()) }
+            a.put("tags",f[4])
+            a.put("recur",f[5])
+            if f[6] != s.original[6] { a.put("blocked-by",f[6]) }
+            if f[7] != s.original[7] { a.put("blocks",f[7]) }
+            a.meta = std.json.decode<Map<str,str>>(f[8]) catch { std.json.Bad { .. } => fail err("Use a JSON object of string keys and values") }
+            a.put("replace-meta","true")
+            notice = db.write(a,true)?
+            if a.word(0) == "add" { s.folded.clear(); s.tab = 0; s.filter_id = 0; s.query = ""; s.tag = ""; s.index = 0; s.child = 0 }
+        }
+        "New entry" => {
+            a.words.push(f[0].clone())
+            a.put("date",f[1].trim())
+            entry_date = day_value(f[1].trim(),s.today)?
+            s.query = ""
+            notice = db.write(a,true)?
+            s.index = 0
+        }
+        "Log time" => {
+            a.words.push(f[0].trim().clone())
+            a.put("note",f[1])
+            notice = db.write(a,true)?
+        }
+        "Delete task" | "Delete subtask" | "Delete entry" | "Delete note" => {
+            if s.mode == "Delete task" && !s.tasks[s.index].blocks.is_empty() && !a.has("cascade") {
+                s.action.put("cascade","true")
+                fail err("This will also unblock dependent tasks. Confirm again to continue.")
+            }
+            notice = db.write(a,true)?
+        }
+        "New subtask" | "Edit subtask" | "New note" | "Edit note" | "Edit entry" => {
+            a.words.push(f[0].clone())
+            notice = db.write(a,true)?
+        }
+        _ => ()
+    }
+    if s.look.language == "es" {
+        notice = match s.mode {
+            "New task" | "Quick add" => "Tarea creada",
+            "New subtask" => "Subtarea añadida",
+            "New note" => "Nota añadida",
+            "New entry" => "Entrada añadida",
+            "Log time" => "Tiempo registrado",
+            "Delete task" | "Delete subtask" | "Delete note" | "Delete entry" => "Elemento eliminado  ·  Ctrl+Z para deshacer",
+            "Set status" | "Set priority" | "Set due date" | "Add tag" | "Remove tag" | "Delete selected tasks" => "${s.selection.len()} tareas actualizadas  ·  Ctrl+Z para deshacer",
+            "Export" => "Exportado a ${f[0]}",
+            "Cancel session" => "Sesión cancelada",
+            _ => "Cambios guardados"
+        }
+    }
+    s.close_editor(false)
+    s.notice = move notice
+    s.load(db)?
+    if entry_date != "" { for i in 0..s.days.len() { if s.days[i].date == entry_date { s.index = i; s.child = s.days[i].entries.len()-1; break } } }
+}
+
+fn State.edit_item(mut s: State, name: str) fails { Error } {
+    let j = s.tab == 3
+    if (name == "new" || name == "today-entry") && j {
+        let date = if name == "new" && s.index < s.days.len() { s.days[s.index].date.clone() } else { s.today.clone() }
+        s.open("New entry",["Entry","Date"],["",date],["journal","add"],0)
+        return
+    }
+    if name == "new" && !s.right { s.task_form(false); return }
+    if s.index >= s.length() { fail err("Select an item first") }
+    if j {
+        if s.child >= s.children() { fail err("No entry selected") }
+        let x = s.days[s.index].entries[s.child].clone()
+        if name == "edit" { s.open("Edit entry",["Entry"],[x.body.clone()],["journal","edit","${x.id}"],0) }
+        if name == "delete" { s.open("Delete entry",[],[x.body.clone()],["journal","delete","${x.id}"]) }
+        return
+    }
+    let id = s.tasks[s.index].id
+    if name == "log" { s.open("Log time",["Duration  ·  1h30m","Note"],["25m",""],["timelog","add","$id"],1); return }
+    if name == "note" { s.open("New note",["Note"],[""],["note","add","$id"],0); return }
+    if name == "sub" || name == "new" { s.open("New subtask",["Title"],[""],["subtask","add","$id"],0); return }
+    if !s.right {
+        if name == "edit" { s.task_form(true) }
+        if name == "delete" { s.open("Delete task",[],[s.tasks[s.index].title.clone()],["delete","$id"]) }
+        return
+    }
+    if s.child >= s.children() { fail err("No subtask selected") }
+    let sub = s.tasks[s.index].subtasks[s.child].clone()
+    if name == "edit" { s.open("Edit subtask",["Title"],[sub.title.clone()],["subtask","edit","$id","${sub.id}"],0) }
+    if name == "delete" { s.open("Delete subtask",[],[sub.title.clone()],["subtask","delete","$id","${sub.id}"]) }
+}

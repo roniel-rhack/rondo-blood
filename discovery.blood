@@ -1,0 +1,183 @@
+namespace rondo
+
+const FILTERS: [str;10] = ["All tasks","Active","Today","Next 7 days","Overdue","Urgent","High priority","In progress","Untagged","Completed"]
+const GROUPS: [str;4] = ["No grouping","Priority","Status","Due date"]
+
+fn shift_date(day: str, n: i64) -> str {
+    let date = std.time.parse_date(day) catch { std.Malformed {} => return day.clone() }
+    std.time.format_date(std.time.add_days(date,n))
+}
+
+fn quick_task(text: str, today: str, es: bool = false) -> Args fails { Error } {
+    let a = Args {}
+    a.put("priority","Medium")
+    let title: Vec<str> = []
+    let tags: Vec<str> = []
+    for x in text.split(" ") {
+        if x.is_empty() { continue }
+        let token = std.text.lower(x)
+        if x.starts_with("#") && x.len() > 1 && !std.text.is_ascii_digit(x.byte(1)) {
+            tags.push(x[1..].clone())
+        } else if token.starts_with("due:") {
+            if token == "due:today" || token == "due:hoy" { a.put("due",today); continue }
+            let d = match token[4..] {
+                "tmrw" | "tomorrow" | "mañana" => shift_date(today,1),
+                "next-week" | "semana" => shift_date(today,7),
+                _ => if valid_date(token[4..]) { token[4..].clone() } else { fail err(date_problem(token[4..],es)) }
+            }
+            a.put("due",d)
+        } else if token.starts_with("recur:") {
+            let i = choice(token[6..],REPEAT) catch { Error { .. } => fail err("Use daily, weekly, monthly or yearly") }
+            a.put("recur",REPEAT[i])
+        } else {
+            let p = match token {
+                "!p1" | "!low" => "Low", "!p2" | "!med" => "Medium",
+                "!p3" | "!high" => "High", "!p4" | "!urgent" => "Urgent", _ => ""
+            }
+            if p != "" { a.put("priority",p) } else { title.push(x.clone()) }
+        }
+    }
+    if title.is_empty() { fail err("Enter a task title") }
+    a.words = ["add",std.text.join(title," ")]
+    a.put("tags",std.text.join(tags,","))
+    a
+}
+
+fn task_index(t: Task) -> str {
+    let out = "${t.title}\n${std.text.join(t.tags," ")}\n${t.description}"
+    for sub in t.subtasks { out.push("\n${sub.title}") }
+    for note in t.notes { out.push("\n${note.body}") }
+    for k in t.metadata.keys_view() { let val = t.metadata.get(k) ?? ""; out.push("\n$k=$val") }
+    std.text.lower(out)
+}
+
+fn score(text: str, q: str) -> u64 {
+    if q == "" { return 1 }
+    if text.starts_with(q) { return 10000 }
+    let pos = std.text.find(text,q) ?? text.len()
+    if pos < text.len() { return 9000-std.num.min(pos,7900u64) }
+    if !fuzzy(text,q) { return 0 }
+    let at = 0u64
+    let cost = 0u64
+    for c in text.chars() {
+        let ch = std.text.decode_char(q,at)
+        if c == ch.c {
+            at += ch.len
+            if at == q.len() { break }
+        } else { cost += 1 }
+    }
+    1000-std.num.min(cost,999u64)
+}
+
+fn bucket(t: Task, today: str, week: str) -> u64 {
+    if t.due_date == "" { return 4 }
+    if t.due_date < today { return 0 }
+    if t.due_date == today { return 1 }
+    if t.due_date <= week { return 2 }
+    3
+}
+
+fn in_filter(t: Task, f: u64, due: u64) -> bool {
+    let open = t.status != "Done"
+    match f {
+        1 => open, 2 => open && due == 1, 3 => open && due == 2,
+        4 => open && due == 0, 5 => open && t.priority == "Urgent",
+        6 => open && (t.priority == "Urgent" || t.priority == "High"),
+        7 => t.status == "In Progress", 8 => t.tags.is_empty(), 9 => !open,
+        _ => true
+    }
+}
+
+fn group_rank(t: Task, group: u64, due: u64) -> u64 {
+    match group {
+        1 => 3-(choice(t.priority,PRIORITY) ?? 0),
+        2 => match t.status { "In Progress" => 0, "Pending" => 1, _ => 2 },
+        3 => due, _ => 0
+    }
+}
+
+fn State.band_label(s: State, t: Task) -> str {
+    let dates = ["Overdue","Today","Next 7 days","Later","No due date"]
+    match s.group {
+        1 => t.priority.clone(), 2 => t.status.clone(),
+        3 => dates[bucket(t,s.today,s.week)].clone(), _ => ""
+    }
+}
+
+@derive(Copy) struct Hit { at: u64, rank: u64 }
+fn State.refresh(mut s: State) {
+    s.detail_cache.width = 0
+    s.detail_auto = true
+    let q = std.text.lower(s.query.trim())
+    s.selection.clear()
+    s.visual = false
+    s.tasks.clear()
+    s.bands.clear()
+    s.results = 0
+    s.journal_count = 0
+    s.days.clear()
+    for i in 0..s.journal.len() {
+        if s.journal[i].hidden && !s.hidden { continue }
+        s.journal_count += 1
+        if s.tab != 3 || score(s.day_index[i],q) > 0 { s.days.push(s.journal[i].clone()) }
+    }
+    if s.tab != 3 {
+        let hits: Vec<Hit> = []
+        for i in 0..s.catalog.len() {
+            let t = s.catalog[i]
+            if s.tab == 1 && t.status == "Done" || s.tab == 2 && t.status != "Done" { continue }
+            let due = bucket(t,s.today,s.week)
+            if !in_filter(t,s.filter_id,due) || (s.tag != "" && !t.tags.contains(s.tag)) { continue }
+            let points = score(s.search_index[i],q)
+            if points == 0 { continue }
+            hits.push(Hit { at:i, rank:group_rank(t,s.group,due)*10001+10000-points })
+        }
+        if s.sort == "priority" { hits.sort_by_key { h => 3u64-(choice(s.catalog[h.at].priority,PRIORITY) ?? 0) } }
+        if s.sort == "due" { hits.sort_by_key { h => if s.catalog[h.at].due_date == "" { "9999-99-99" } else { s.catalog[h.at].due_date.clone() } } }
+        if s.sort == "title" { hits.sort_by_key { h => std.text.lower(s.catalog[h.at].title) } }
+        if s.group != 0 || q != "" { hits.sort_by_key { h => h.rank } }
+        s.results = hits.len()
+        for h in hits {
+            if s.group != 0 {
+                let label = s.band_label(s.catalog[h.at])
+                let n = s.bands.len()
+                if n == 0 || s.bands[n-1].label != label {
+                    let folded = s.folded.contains(label)
+                    s.bands.push(Band { label,first:s.tasks.len(),folded })
+                }
+                let i = s.bands.len()-1
+                s.bands[i].count += 1
+                if s.bands[i].folded { continue }
+            }
+            s.tasks.push(s.catalog[h.at].clone())
+        }
+    }
+    if s.index >= s.length() { s.index = 0 }
+    if s.child >= s.children() { s.child = 0 }
+}
+
+
+fn highlight(mut v: tui.View<str>, value: str, query: str, color: ui.tokens.PackedColor) {
+    let th = v.theme()
+    let q = std.text.lower(query.trim())
+    let lower = std.text.lower(value)
+    if q == "" || !fuzzy(lower,q) { v.text(value,width:.Fill,height:.fixed(1),foreground:color); return }
+    let from = std.text.find(lower,q) ?? 0
+    let at = 0u64
+    let start = 0u64
+    let p = 0u64
+    v.rich(width:.Fill,height:.fixed(1)) { v =>
+        while p < value.len() && at < q.len() {
+            let end = std.text.next_grapheme(value,p)
+            let part = std.text.lower(value[p..end])
+            if p >= from && std.text.matches_at(q,at,part) {
+                if p > start { v.span(value[start..p],foreground:color) }
+                v.span(value[p..end],foreground:th.base,background:th.warn.foreground)
+                start = end
+                at += part.len()
+            }
+            p = end
+        }
+        if start < value.len() { v.span(value[start..],foreground:color) }
+    }
+}

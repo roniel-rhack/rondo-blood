@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: darwin-arm64
+          - runner: ubuntu-24.04
+            target: linux-amd64
+    defaults:
+      run:
+        working-directory: rondo-blood
+    env:
+      BLOOD_CPU: generic
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: rondo-blood
+          persist-credentials: false
+
+      - uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
+        with:
+          working-directory: rondo-blood
+          cache: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Check the locked package and run native tests
+        run: |
+          blood pkg fetch --frozen
+          make test
+          git diff --exit-code -- package.blood package.lock
+
+      - name: Build and test terminal interactions
+        run: make terminal
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: roniel-rhack/rondo
+          ref: 97278d273bb53b1f9391c354f697b80a08b5bf18
+          path: rondo
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: rondo/go.mod
+          cache-dependency-path: rondo/go.sum
+
+      - name: Build the Go reference
+        working-directory: rondo
+        run: go build -mod=readonly -o rondo ./cmd/todo
+
+      - name: Compare CLI and SQLite behavior
+        run: python3 tests/compatibility.py
+
+      - name: Measure performance on manual runs
+        if: github.event_name == 'workflow_dispatch' && runner.os == 'macOS'
+        run: python3 tests/benchmark.py ./rondo ../rondo/rondo
+
+      - name: Package and smoke-test the binary
+        run: python3 packaging/archive.py ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rondo-blood-${{ matrix.target }}
+          path: rondo-blood/dist/rondo-blood-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7

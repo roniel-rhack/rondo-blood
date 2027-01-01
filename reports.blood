@@ -1,0 +1,113 @@
+namespace rondo
+
+fn fuzzy(text: str, pattern: str) -> bool {
+    if pattern == "" { return true }
+    let at: u64 = 0
+    for c in text.chars() {
+        let ch = std.text.decode_char(pattern,at)
+        if c == ch.c {
+            at += ch.len
+            if at == pattern.len() { return true }
+        }
+    }
+    false
+}
+
+fn matches(t: Task, a: Args, today: str) -> bool {
+    let status = std.text.lower(a.flag("status","all"))
+    if status == "open" {
+        if t.status == "Done" { return false }
+    } else if status != "all" && (if status == "active" || status == "in-progress" || status == "inprogress" { "in progress" } else { status.clone() }) != std.text.lower(t.status) { return false }
+    if a.has("priority") && std.text.lower(t.priority) != std.text.lower(a.flag("priority")) { return false }
+    if a.has("overdue") && (t.due_date == "" || t.due_date >= today || t.status == "Done") { return false }
+    if a.has("due-before") && (t.due_date == "" || t.due_date > a.flag("due-before")) { return false }
+    if a.has("due-after") && (t.due_date == "" || t.due_date < a.flag("due-after")) { return false }
+    if !a.tags.is_empty() {
+        let found = false
+        for tag in a.tags { for name in t.tags { if std.text.eq_ignore_ascii_case(name,tag) { found = true } } }
+        if !found { return false }
+    }
+    for k in a.meta.keys_view() {
+        if !t.metadata.contains(k) || (t.metadata.get(k) ?? "") != (a.meta.get(k) ?? "") { return false }
+    }
+    let search = std.text.lower(a.flag("search"))
+    if search == "" { return true }
+    if a.has("fuzzy") { return score(task_index(t),search) > 0 }
+    std.text.lower("${t.title} ${t.description}").contains(search)
+}
+
+fn filtered(tasks: Vec<Task>, a: Args, today: str) -> Vec<Task> fails { Error } {
+    for key in ["due-before","due-after"] {
+        if a.has(key) && !valid_date(a.flag(key)) { fail err("Invalid $key date") }
+    }
+    if a.has("priority") { let _ = choice(a.flag("priority"),PRIORITY)? }
+    let out: Vec<Task> = []
+    for t in tasks { if matches(t,a,today) { out.push(t.clone()) } }
+    match a.flag("sort","created") {
+        "priority" => out.sort_by_key { t => 3u64 - (choice(t.priority,PRIORITY) ?? 0) },
+        "due" => out.sort_by_key { t => if t.due_date == "" { "9999-99-99" } else { t.due_date.clone() } },
+        "created" => (),
+        _ => fail err("Sort by created, due or priority")
+    }
+    let n = std.num.parse_u64(a.flag("limit","0")) catch { std.Malformed {} => fail err("Invalid limit"), std.Overflow {} => fail err("Invalid limit") }
+    if n > 0 && n < out.len() { out.truncate(n) }
+    out
+}
+
+@derive(std.Json,Copy) struct Counts { low: u64 = 0, medium: u64 = 0, high: u64 = 0, urgent: u64 = 0 }
+@derive(std.Json,Copy) struct Totals { total: u64 = 0, pending: u64 = 0, active: u64 = 0, done: u64 = 0, by_priority: Counts = Counts {} }
+@derive(std.Json,Copy) struct Progress { today: u64 = 0, goal: u64 = 8, streak_days: u64 = 0, total_min_30days: u64 = 0 }
+@derive(std.Json) struct Stats { tasks: Totals = Totals {}, focus: Progress = Progress {} }
+@derive(std.Json) struct Daily { today: u64, goal: u64, streak_days: u64, date: str }
+
+fn counts(tasks: Vec<Task>) -> Totals {
+    let n = Totals { total: tasks.len() }
+    for t in tasks {
+        if t.status == "Done" { n.done += 1; continue }
+        if t.status == "In Progress" { n.active += 1 } else { n.pending += 1 }
+        match t.priority {
+            "Urgent" => n.by_priority.urgent += 1, "High" => n.by_priority.high += 1,
+            "Medium" => n.by_priority.medium += 1, _ => n.by_priority.low += 1
+        }
+    }
+    n
+}
+
+fn Db.history(db: Db, days: u64, work_only: bool = true) -> Map<str,u64> needs { SQLite } fails { Error } {
+    let kind = if work_only { "kind=0 and" } else { "" }
+    let raw = db.scalar("select json_group_object(day,n) from (select date(completed_at) day,count(*) n from focus_sessions where $kind datetime(completed_at)>=datetime('now','-$days days') group by day order by day desc)")?
+    std.json.decode<Map<str,u64>>(raw) catch { std.json.Bad { .. } => fail err("Invalid focus history") }
+}
+
+fn Db.progress(db: Db, goal: u64) -> Progress needs { SQLite } fails { Error } {
+    let today = db.scalar("select date('now')")?
+    let by_day = db.history(100000)?
+    let minutes = db.scalar("select coalesce(sum(duration/60000000000.0),0) from focus_sessions where kind=0 and completed_at is not null and datetime(completed_at)>=datetime('now','-30 days')")?
+    let streak: u64 = 0
+    let date = today.clone()
+    while by_day.contains(date) {
+        streak += 1
+        date = day_value("yesterday",date)?
+    }
+    Progress { today: by_day.get(today) ?? 0, goal: goal, streak_days: streak, total_min_30days: (std.num.parse_f64(minutes) ?? 0.0).to_u64() }
+}
+
+fn stats_text(n: Totals, p: Progress) -> str {
+    let c = n.by_priority
+    "TASKS\nPending  ${n.pending}    Active  ${n.active}    Done  ${n.done}    Total  ${n.total}\n\nOPEN TASKS BY PRIORITY\nUrgent  ${c.urgent}    High  ${c.high}    Medium  ${c.medium}    Low  ${c.low}\n\nFOCUS\nToday  ${p.today} / ${p.goal}    Streak  ${p.streak_days} days    Last 30 days  ${p.total_min_30days} min"
+}
+
+fn details(t: Task, c: Config) -> str {
+    let text = "#${t.id}  ${t.title}\n${t.status}    ${t.priority}\n${t.description}\n"
+    if t.due_date != "" { text.push("Due  ${display(t.due_date,c.date_format)}\n") }
+    if t.recurrence != "" { text.push("Repeats  ${t.recurrence}\n") }
+    text.push("Created  ${display(t.created_at,c.datetime_format)}\nUpdated  ${display(t.updated_at,c.datetime_format)}\n")
+    for tag in t.tags { text.push("#$tag  ") }
+    for k in t.metadata.keys_view() { let val = t.metadata.get(k) ?? ""; text.push("$k=$val  ") }
+    for b in t.blocked_by_detail { text.push("\nBlocked by #${b.id}  ${b.title}  ${b.status}") }
+    for b in t.blocks_detail { text.push("\nBlocks #${b.id}  ${b.title}  ${b.status}") }
+    for x in t.subtasks { let mark = if x.completed { "x" } else { " " }; text.push("\n[$mark] #${x.id}  ${x.title}") }
+    for x in t.notes { text.push("\nNote #${x.id}  ${display(x.created_at,c.datetime_format)}  ${x.body}") }
+    for x in t.time_logs { text.push("\nLog #${x.id}  ${display(x.logged_at,c.datetime_format)}  ${x.duration}  ${x.note}") }
+    text
+}

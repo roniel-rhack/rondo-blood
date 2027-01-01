@@ -1,0 +1,159 @@
+namespace rondo
+
+// The system SQLite library shares WAL locking and file semantics with RonDO's Go client.
+extern service SQLite {
+    fn open(path: std.ffi.CStr, mut handle: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    fn close(handle: u64) -> i32 = "sqlite3_close"
+    fn exec(handle: u64, sql: std.ffi.CStr, callback: u64, ctx: u64, err: u64) -> i32 = "sqlite3_exec"
+    fn error(handle: u64) -> std.ffi.CStr = "sqlite3_errmsg"
+    fn prepare(handle: u64, sql: std.ffi.CStr, n: i32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn step(stmt: u64) -> i32 = "sqlite3_step"
+    fn text(stmt: u64, i: i32) -> Option<std.ffi.CStr> = "sqlite3_column_text"
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn last(handle: u64) -> i64 = "sqlite3_last_insert_rowid"
+    fn changes(handle: u64) -> i32 = "sqlite3_changes"
+    fn timeout(handle: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+}
+
+struct Error { message: str }
+fn err(text: str) -> Error { Error { message: text.clone() } }
+@derive(Copy) struct Db { handle: u64 }
+
+fn connect(path: str, readonly: bool = false) -> Db needs { SQLite } fails { Error } {
+    provide { std.mem.Arena } {
+        let h: u64 = 0
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed {} => fail err("Invalid path") }
+        if SQLite.open(name, mut h, if readonly { 1 } else { 6 }, 0) != 0 {
+            if h != 0 { let _ = SQLite.close(h) }
+            fail err("Cannot open $path")
+        }
+        let _ = SQLite.timeout(h, 4000)
+        Db { handle: h }
+    }
+}
+
+fn Db.close(db: Db) needs { SQLite } { let _ = SQLite.close(db.handle) }
+fn Db.problem(db: Db) -> Error needs { SQLite } {
+    err(SQLite.error(db.handle).to_str() ?? "SQLite error")
+}
+
+fn quote(s: str) -> str { let escaped = s.replace("'", "''"); "'$escaped'" }
+
+fn Db.exec(db: Db, sql: str) needs { SQLite } fails { Error } {
+    provide { std.mem.Arena } {
+        let query = std.ffi.CStr.from_str(sql) catch { std.Malformed {} => fail err("Invalid NUL in text") }
+        if SQLite.exec(db.handle, query, 0, 0, 0) != 0 { fail db.problem() }
+    }
+}
+
+fn Db.scalar(db: Db, sql: str) -> str needs { SQLite } fails { Error } {
+    provide { std.mem.Arena } {
+        let query = std.ffi.CStr.from_str(sql) catch { std.Malformed {} => fail err("Invalid NUL in text") }
+        let stmt: u64 = 0
+        if SQLite.prepare(db.handle, query, -1, mut stmt, 0) != 0 { fail db.problem() }
+        defer { let _ = SQLite.finalize(stmt) }
+        let rc = SQLite.step(stmt)
+        if rc == 101 { return "" }
+        if rc != 100 { fail db.problem() }
+        let .Some(c) = SQLite.text(stmt, 0) else { return "" }
+        c.to_str() catch { std.Malformed {} => fail err("Invalid database text") }
+    }
+}
+
+test "SQL text stays data" {
+    provide { SQLite } {
+        let db = connect(":memory:")?
+        defer db.close()
+        let s = "don't; drop table tasks; --"
+        assert db.scalar("select ${quote(s)}")? == s
+    }
+}
+
+const NOW: str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')"
+fn Db.today(db: Db) -> str needs { SQLite } fails { Error } {
+    db.scalar("select date('now','localtime')")?
+}
+
+fn Db.ensure(db: Db, table: str, column: str, spec: str) needs { SQLite } fails { Error } {
+    if db.scalar("select name from pragma_table_info('$table') where name='$column'")? == "" {
+        db.exec("alter table $table add column $column $spec")?
+    }
+}
+
+fn Db.setup(db: Db) needs { SQLite } fails { Error } {
+    db.exec("pragma journal_mode=WAL; pragma foreign_keys=ON; begin immediate")?
+    errdefer { db.exec("rollback") ?? () }
+    db.exec(SCHEMA)?
+    for name in ["recur_freq", "recur_interval"] { db.ensure("tasks", name, "INTEGER NOT NULL DEFAULT 0")? }
+    db.ensure("tasks", "metadata", "TEXT NOT NULL DEFAULT '{}'")?
+    for name in ["kind", "cycle_pos"] { db.ensure("focus_sessions", name, "INTEGER NOT NULL DEFAULT 0")? }
+    db.exec("commit")?
+}
+
+fn Db.backup(db: Db, dir: str) needs { SQLite, std.sys.Fs } fails { Error } {
+    let day = db.today()?
+    let dest = "$dir/backup-$day.db"
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail err("Cannot create $dir") }
+    if !(std.sys.Fs.exists(dest) ?? false) { db.exec("vacuum into ${quote(dest)}")? }
+    let cutoff = db.scalar("select date('now','localtime','-30 days')")?
+    let files = std.sys.Fs.list(dir) ?? []
+    for file in files {
+        let n = file.name
+        if n.len() == 20 && n.starts_with("backup-") && n.ends_with(".db") {
+            let d = n[7..17]
+            if valid_date(d) && d < cutoff { std.sys.Fs.remove("$dir/$n") ?? () }
+        }
+    }
+}
+
+fn valid_date(d: str) -> bool {
+    let dt = std.time.parse_date(d) catch { std.Malformed {} => return false }
+    std.time.format_date(dt) == d
+}
+
+fn day_value(day: str, today: str) -> str fails { Error } {
+    if day == "today" || day == "hoy" || day == "" { return today.clone() }
+    if day == "tmrw" || day == "tomorrow" || day == "mañana" { return shift_date(today,1) }
+    if day == "next-week" || day == "semana" { return shift_date(today,7) }
+    if day == "yesterday" {
+        let d = std.time.parse_date(today) catch { std.Malformed {} => fail err("Invalid date") }
+        return std.time.format_date(std.time.add_days(d, -1))
+    }
+    if !valid_date(day) { fail err(date_problem(day,false)) }
+    day.clone()
+}
+
+fn number(s: str) -> u64 fails { Error } {
+    let n = std.num.parse_u64(s) ?? 0
+    if n == 0 || n > 9223372036854775807 { fail err("Expected a positive number, got '$s'") }
+    n
+}
+
+fn duration(s: str) -> u64 fails { Error } {
+    let total: u64 = 0
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_digit(b) || b == 46 { continue }
+        let unit: u64 = match b {
+            104 => 3600000000000,
+            109 => 60000000000,
+            115 => 1000000000,
+            _ => fail err("Use a duration such as 1h30m")
+        }
+        let x = std.num.parse_f64(s[start..i]) ?? -1.0
+        if !(x >= 0.0 && x < 9223372036854775807.0 / unit.to_f64()) { fail err("Invalid duration") }
+        total += (x * unit.to_f64()).to_u64()
+        if total > 9223372036854775807 { fail err("Duration too long") }
+        start = i + 1
+    }
+    if start != s.len() || total == 0 { fail err("Use a positive duration such as 45m") }
+    total
+}
+
+fn elapsed(ns: u64) -> str {
+    let m = ns / 60000000000
+    if m < 60 { return "${m}m" }
+    if m % 60 == 0 { return "${m / 60}h" }
+    "${m / 60}h ${m % 60}m"
+}

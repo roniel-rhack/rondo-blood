@@ -1,0 +1,189 @@
+namespace rondo
+
+fn Db.changed(db: Db, sql: str) needs { SQLite } fails { Error } {
+    db.exec(sql)?
+    if SQLite.changes(db.handle) == 0 { fail err("Record not found") }
+}
+
+fn Db.save_task(db: Db, a: Args) -> str needs { SQLite } fails { Error } {
+    let creating = a.word(0) == "add"
+    let id: u64 = 0
+    if creating {
+        let title = quote(a.require(1)?)
+        db.exec("insert into tasks(title,created_at,updated_at) values($title,$NOW,$NOW)")?
+        id = SQLite.last(db.handle).to_u64()
+    } else {
+        id = number(a.require(1)?)?
+        if a.has("title") && a.flag("title").trim() == "" { fail err("Title cannot be blank") }
+    }
+    let fields: Vec<str> = ["updated_at=$NOW"]
+    if a.has("title") { fields.push("title=${quote(a.flag("title"))}") }
+    if a.has("desc") { fields.push("description=${quote(a.flag("desc"))}") }
+    if a.has("priority") { fields.push("priority=${choice(a.flag("priority"),PRIORITY)?}") }
+    if a.has("clear-due") { fields.push("due_date=null") }
+    else if a.has("due") { fields.push("due_date=${quote(day_value(a.flag("due"),db.today()?)?)}") }
+    if a.has("recur") {
+        let freq = choice(a.flag("recur"),REPEAT)?
+        if a.has("interval") { fields.push("recur_interval=${limit_value(a.flag("interval"),999)?},recur_freq=$freq") }
+        else { fields.push("recur_interval=case when recur_freq=$freq then max(1,recur_interval) else 1 end,recur_freq=$freq") }
+    }
+    if a.has("replace-meta") { fields.push("metadata=${quote(std.json.encode(a.meta))}") }
+    else if !a.meta.is_empty() {
+        let patch = quote(std.json.encode(a.meta))
+        fields.push("metadata=json_patch(coalesce(metadata,'{}'),$patch)")
+    }
+    if !creating && fields.len() == 1 && !a.has("tags") && !a.has("blocked-by") && !a.has("clear-blocks") && !a.has("blocks") {
+        fail err("No fields to update")
+    }
+    let changes = std.text.join(fields,",")
+    db.changed("update tasks set $changes where id=$id")?
+    if a.has("tags") {
+        db.exec("delete from tags where task_id=$id")?
+        for tag in a.flag("tags").split(",") {
+            if tag.trim() != "" { db.exec("insert into tags(task_id,name) values($id,${quote(tag.trim())})")? }
+        }
+    }
+    if a.has("blocks") || a.has("clear-blocks") { db.exec("delete from task_dependencies where blocked_by=$id")? }
+    if a.has("blocked-by") {
+        db.exec("delete from task_dependencies where task_id=$id")?
+        for item in a.flag("blocked-by").split(",") {
+            if item.trim() != "" { db.link(id,number(item.trim())?,true)? }
+        }
+    }
+    if a.has("blocks") && !a.has("clear-blocks") {
+        for item in a.flag("blocks").split(",") {
+            if item.trim() != "" { db.link(number(item.trim())?,id,true)? }
+        }
+    }
+    if creating && a.has("quiet") { return "$id" }
+    let verb = if creating { "Created" } else { "Updated" }
+    let title = db.scalar("select title from tasks where id=$id")?
+    "$verb task #$id: $title"
+}
+
+fn Db.status(db: Db, id: u64, target: str, completion: Completion = Completion {}) -> str needs { SQLite } fails { Error } {
+    let current = db.scalar("select status from tasks where id=$id")?
+    if current == "" { fail err("Task #$id not found") }
+    let prev = std.num.parse_u64(current) ?? 0
+    let next = match target {
+        "" => (prev+1)%3,
+        "active" => 1,
+        _ => choice(target,STATUS)?
+    }
+    if next == 2 && prev != 2 {
+        if completion.include_pending { db.exec("update subtasks set completed=1 where task_id=$id and completed=0")? }
+        let freq = std.num.parse_u64(db.scalar("select recur_freq from tasks where id=$id")?) ?? 0
+        if freq > 0 {
+            let due = db.scalar("select coalesce(due_date,date('now','localtime')) from tasks where id=$id")?
+            let interval = std.num.parse_u64(db.scalar("select max(1,recur_interval) from tasks where id=$id")?) ?? 1
+            let date = quote(next_due(due,freq,interval)?)
+            db.exec("insert into tasks(title,description,priority,due_date,created_at,updated_at,recur_freq,recur_interval,metadata)
+                select title,description,priority,$date,$NOW,$NOW,recur_freq,$interval,metadata from tasks where id=$id")?
+            let spawned = SQLite.last(db.handle)
+            db.exec("insert into tags(task_id,name) select $spawned,name from tags where task_id=$id")?
+            if completion.copy_checklist {
+                db.exec("insert into subtasks(task_id,title,completed,position) select $spawned,title,0,position from subtasks where task_id=$id order by position,id")?
+            }
+        }
+    }
+    db.changed("update tasks set status=$next,updated_at=$NOW where id=$id")?
+    "Task #$id status: ${STATUS[next]}"
+}
+
+fn Db.child(db: Db, a: Args) -> str needs { SQLite } fails { Error } {
+    let kind = a.word(0)
+    let action = a.word(1)
+    let id = number(a.require(2)?)?
+    let table = if kind == "note" { "task_notes" } else { "subtasks" }
+    let col = if kind == "note" { "body" } else { "title" }
+    if kind == "recur" {
+        let freq = match action {
+            "clear" => 0, "set" => choice(a.require(3)?,REPEAT)?, _ => fail err("Use recur set or clear")
+        }
+        db.changed("update tasks set recur_freq=$freq,recur_interval=${limit_value(a.flag("interval","1"),999)?},updated_at=$NOW where id=$id")?
+        return "Recurrence: ${REPEAT[freq]}"
+    }
+    if action == "add" {
+        let value = quote(a.require(3)?)
+        match kind {
+            "subtask" => db.exec("insert into subtasks(task_id,title,position) select $id,$value,coalesce(max(position)+1,0) from subtasks where task_id=$id")?,
+            "note" => db.exec("insert into task_notes(task_id,body,created_at) values($id,$value,$NOW)")?,
+            "timelog" => {
+                let ns = duration(a.word(3))?
+                let text = quote(a.flag("note"))
+                db.exec("insert into time_logs(task_id,duration,note,logged_at) values($id,$ns,$text,$NOW)")?
+                return "Logged ${elapsed(ns)} to task #$id"
+            }
+            _ => fail err("Invalid action")
+        }
+        return "Added $kind to task #$id"
+    }
+    if kind == "timelog" { fail err("Use timelog add, list or summary") }
+    let child = number(a.require(3)?)?
+    let filter = "where id=$child and task_id=$id"
+    match action {
+        "edit" => db.changed("update $table set $col=${quote(a.require(4)?)} $filter")?,
+        "delete" => db.changed("delete from $table $filter")?,
+        "done" if kind == "subtask" => db.changed("update subtasks set completed=1-completed $filter")?,
+        _ => fail err("Invalid $kind action")
+    }
+    "$kind #$child: $action"
+}
+
+fn Db.write_day(db: Db, a: Args) -> str needs { SQLite } fails { Error } {
+    let action = a.word(1)
+    let value = a.require(2)?
+    if action == "add" {
+        let day = day_value(a.flag("date"),db.today()?)?
+        db.exec("insert into journal_notes(date,created_at,updated_at) values('$day',$NOW,$NOW) on conflict(date) do update set updated_at=$NOW")?
+        db.exec("insert into journal_entries(note_id,body,created_at) select id,${quote(value)},$NOW from journal_notes where date='$day'")?
+        return "Added journal entry to $day"
+    }
+    if action == "hide" {
+        let day = day_value(value,db.today()?)?
+        db.changed("update journal_notes set hidden=1-hidden,updated_at=$NOW where date='$day'")?
+        return "Toggled visibility for $day"
+    }
+    let id = number(value)?
+    db.exec("update journal_notes set updated_at=$NOW where id=(select note_id from journal_entries where id=$id)")?
+    match action {
+        "delete" => db.changed("delete from journal_entries where id=$id")?,
+        "edit" => db.changed("update journal_entries set body=${quote(a.require(3)?)} where id=$id")?,
+        _ => fail err("Unknown journal action")
+    }
+    "Journal entry #$id: $action"
+}
+
+fn Db.write(db: Db, a: Args, remember: bool = false) -> str needs { SQLite } fails { Error } {
+    db.exec("begin immediate")?
+    errdefer { db.exec("rollback") ?? () }
+    if remember { db.capture()? }
+    let out = db.perform(a)?
+    if remember { db.finish_capture()? }
+    db.exec("commit")?
+    out
+}
+
+fn Db.perform(db: Db, a: Args) -> str needs { SQLite } fails { Error } {
+    match a.word(0) {
+        "add" | "edit" => db.save_task(a)?,
+        "delete" => {
+            let id = number(a.require(1)?)?
+            if !a.has("cascade") && db.scalar("select 1 from task_dependencies where blocked_by=$id")? != "" {
+                fail err("Task blocks other tasks. Use --cascade to unblock them.")
+            }
+            db.changed("delete from tasks where id=$id")?
+            "Deleted task #$id"
+        }
+        "done" => {
+            let _ = a.require(1)?
+            let messages: Vec<str> = []
+            for i in 1..a.words.len() { messages.push(db.status(number(a.word(i))?,"done")?) }
+            std.text.join(messages,"\n")
+        }
+        "status" => db.status(number(a.require(1)?)?,a.word(2))?,
+        "subtask" | "note" | "timelog" | "recur" => db.child(a)?,
+        "journal" => db.write_day(a)?,
+        _ => fail err("Unknown command. Try rondo --help")
+    }
+}
